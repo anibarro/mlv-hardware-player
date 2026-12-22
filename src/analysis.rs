@@ -85,24 +85,24 @@ pub fn white_level(m: &Mlv) -> Option<i32> {
 }
 
 fn clip_level(hist: &[u32], black: i32, white: i32) -> Option<i32> {
-    // Enough to rule out a few odd pixels.
-    const LEAST: u32 = 30;
+    // Enough to rule out sparks and defective pixels.
+    const LEAST: u32 = 100;
     let range = white - black;
-    let mut above = 0;
-    let top = (0..hist.len()).rev().find(|&v| {
-        above += hist[v];
-        above >= LEAST
-    })? as i32;
+    // The highest level that holds a real pile all by itself.
+    let top = hist.iter().rposition(|&n| n >= LEAST)?;
+    let pile = hist[top];
     // Close to the recorded level, that one is as good. Far below, it is more
     // likely something odd in the picture than the sensor.
-    if top > white - range / 50 || top < black + range / 2 {
+    if top as i32 > white - range / 50 || (top as i32) < black + range / 2 {
         return None;
     }
-    let band = range / 500 + 1;
-    let sum = |from: i32| hist[from as usize..(from + band) as usize].iter().sum::<u32>();
-    let pile: u32 = hist[(top - band + 1) as usize..].iter().sum();
-    let below = (2..=10).map(|i| sum(top + 1 - i * band)).max()?;
-    (pile > 4 * below.max(LEAST / 4)).then_some(top)
+    // Light can't get past a clipped sensor.
+    if hist[top + 1..].iter().sum::<u32>() > pile / 50 {
+        return None;
+    }
+    let band = (range / 500 + 1) as usize;
+    let below = (1..=9).map(|i| hist[top - i * band..top - (i - 1) * band].iter().sum::<u32>()).max()?;
+    (pile > 4 * below).then_some(top as i32)
 }
 
 /// Runs on a few frames spread over the clip. `focus` marks pixels that are
@@ -371,6 +371,19 @@ mod tests {
         let mut clipped = hist(&|v| if v < 3490.0 { bell(v, 2500.0, 400.0, 900.0) } else { 0.0 });
         clipped[3490] = 9000;
         assert_eq!(clip_level(&clipped, 2047, 3817), Some(3490));
+        // A few highlights that thin out over many levels, from an EOS 6D clip.
+        let tail = [1173, 1140, 1085, 788, 718, 513, 307, 160, 114, 58, 28, 3, 2, 0, 4, 0, 3];
+        let mut seed = 1u32;
+        let mut sparse = vec![0; 1 << 14];
+        for (i, &n) in tail.iter().enumerate() {
+            for _ in 0..n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                sparse[(12000 + i * 250 + (seed >> 16) as usize % 250).min(16382)] += 1;
+            }
+        }
+        assert_eq!(clip_level(&sparse, 2047, 16200), None);
+        sparse[16382] = 0;
+        assert_eq!(clip_level(&sparse, 2047, 16200), None);
         // Already right.
         assert_eq!(clip_level(&clipped, 2047, 3495), None);
         assert_eq!(clip_level(&[0; 5000], 2047, 3817), None);

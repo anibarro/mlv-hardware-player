@@ -103,6 +103,9 @@ fn facts(c: &Clip) -> Vec<(&'static str, String)> {
     let missing = m.duration_slots() as usize - m.frames.len();
     let dropped = if missing > 0 { format!(", {missing} dropped") } else { String::new() };
     v.push(("Length", format!("{} at {:.3} fps, {} frames{dropped}", time_text(m.duration_slots() as f64 / m.fps), m.fps, m.frames.len())));
+    let (kelvin, tint) = c.white_balance();
+    let source = if c.as_shot.is_some() { "from the camera" } else { "estimated" };
+    v.push(("White bal.", format!("{kelvin:.0} K, tint {tint:+.0}, {source}")));
     v.push(("Sound", m.audio.map_or("none".into(), |a| format!("{} Hz, {} channels", a.rate, a.channels))));
     let focus = match &c.focus {
         Some((_, focus::Source::File)) => "custom map file",
