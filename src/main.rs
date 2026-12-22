@@ -3,7 +3,7 @@
 use mlvplay::gpu::{self, Gpu};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Demosaic, Fixes, Look};
-use mlvplay::{app, lut, stream, thumbnail, yuv};
+use mlvplay::{app, lut, stream, thumbnail};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -191,6 +191,17 @@ impl Offline {
         self.gpu.develop(&self.clip, &f, &self.fixes);
         self.gpu.render_image(&self.clip, &self.look, self.size.0, self.size.1)
     }
+
+    /// I420. The stream can't name its matrix, so use the one players assume
+    /// for the size: BT.709 for HD and BT.601 for anything smaller.
+    fn video(&mut self, index: usize) -> Result<Vec<u8>, String> {
+        let f = self.clip.decode(index)?;
+        self.gpu.upload(&f);
+        self.gpu.develop(&self.clip, &f, &self.fixes);
+        let (w, h) = self.size;
+        let p = self.gpu.start_i420(&self.clip, &self.look, w, h, h > 576);
+        self.gpu.finish_i420(p)
+    }
 }
 
 fn snapshot(a: &Args, file: &Path) -> Result<(), String> {
@@ -207,14 +218,12 @@ fn y4m(a: &Args, file: &Path) -> Result<(), String> {
     let fps = (o.clip.mlv.fps * 1000.0).round() as u32;
     let io = |e: std::io::Error| e.to_string();
     writeln!(out, "YUV4MPEG2 W{w} H{h} F{fps}:1000 Ip A1:1 C420mpeg2").map_err(io)?;
-    // The stream can't name its matrix, so use the one players assume for the
-    // size: BT.709 for HD and BT.601 for anything smaller.
     let mut last = None;
     for slot in 0..o.clip.mlv.duration_slots() {
         let i = o.clip.mlv.frame_at_slot(slot);
         if last.as_ref().is_none_or(|(n, _)| *n != i) {
-            match o.render(i) {
-                Ok(img) => last = Some((i, yuv::i420(&img, w, h, h > 576))),
+            match o.video(i) {
+                Ok(yuv) => last = Some((i, yuv)),
                 Err(e) => eprintln!("{e}"), // repeat the previous picture
             }
         }
@@ -251,6 +260,14 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     frames.iter().try_for_each(&mut run)?;
     let gpu = t.elapsed().as_secs_f64() / count as f64;
     println!("upload and develop: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
+    drop(o);
+    // Everything mpv and VLC wait for, short of sending it.
+    let v = stream::Virtual::new(Clip::open(file)?);
+    v.copy(v.frame_bytes(0, 1), &mut std::io::sink()).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    v.copy(v.frame_bytes(1, n.min(200)), &mut std::io::sink()).map_err(|e| e.to_string())?;
+    let fps = (n.min(200) - 1) as f64 / t.elapsed().as_secs_f64();
+    println!("for other players: {fps:.0} fps, the clip needs {:.0}", v.fps());
     Ok(())
 }
 

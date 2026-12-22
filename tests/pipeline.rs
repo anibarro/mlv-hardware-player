@@ -306,3 +306,46 @@ fn thumbnail_matches_the_player() {
         assert!(db > 24.0, "{db} for {spec:?}");
     }
 }
+
+#[test]
+fn video_has_the_colours_of_the_picture() {
+    let dir = Temp::new("i420");
+    let clip = dir.clip(&Spec { width: 648, height: 362, ..plain() });
+    let (_, device, queue) = headless().unwrap();
+    let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+    gpu.set_clip(&clip).unwrap();
+    let look = clip.default_look();
+    // Not a multiple of four, which the packing has to cope with.
+    let (w, h) = (646, 362);
+    let mut show = |i: usize| {
+        let f = clip.decode(i).unwrap();
+        gpu.upload(&f);
+        gpu.develop(&clip, &f, &Fixes::default());
+        let rgba = gpu.render_image(&clip, &look, w, h).unwrap();
+        (rgba, gpu.start_i420(&clip, &look, w, h, true))
+    };
+    // Both are under way at once.
+    let (a, b) = (show(0), show(2));
+    for (rgba, pending) in [b, a] {
+        let yuv = gpu.finish_i420(pending).unwrap();
+        let (w, h) = (w as usize, h as usize);
+        assert_eq!(yuv.len(), w * h * 3 / 2);
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let px = |y: usize| &rgba[(y * w + x) * 4..][..3];
+                let mean: Vec<f32> = px(y).iter().zip(px(y + 1)).map(|(a, b)| (*a as f32 + *b as f32) / 2.0).collect();
+                let dot = |k: [f32; 3], v: &[f32]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+                let top: Vec<f32> = px(y).iter().map(|&v| v as f32).collect();
+                let c = y / 2 * (w / 2) + x / 2;
+                let want = [
+                    (yuv[y * w + x], 16.0 + dot([0.18259, 0.61423, 0.06201], &top)),
+                    (yuv[w * h + c], 128.0 + dot([-0.10064, -0.33857, 0.43922], &mean)),
+                    (yuv[w * h * 5 / 4 + c], 128.0 + dot([0.43922, -0.39894, -0.04027], &mean)),
+                ];
+                for (got, want) in want {
+                    assert!((got as f32 - want).abs() < 1.0, "{x} {y}: {got} {want}");
+                }
+            }
+        }
+    }
+}

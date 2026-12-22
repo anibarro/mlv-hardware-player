@@ -35,35 +35,46 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
     let gain = if clip.analysis.stripes_needed { clip.analysis.stripes } else { [1.0; 8] };
     let dark_row = f.dark_row.or(dual.map(|d| d.dark_row)).unwrap_or(0) as usize;
 
-    let mut sums = vec![[(0f32, 0u32); 3]; tw * th];
-    for y in 0..h {
-        if dual.is_some() && (y + 4 - dark_row) % 4 >= 2 {
-            continue;
-        }
+    let look = clip.default_look();
+    let develop = Develop::new(clip, &look);
+    // Blown highlights are only recognised pixel by pixel, so the white balance
+    // comes before averaging. Otherwise their edges would turn pink.
+    let mut sums = vec![([0f32; 3], 0u32); tw * th];
+    let (first, step) = if dual.is_some() { (dark_row, 4) } else { (0, 2) };
+    let mut last = [0f32; 3];
+    for y in (first..h - 1).step_by(step) {
         let row = y * th / h * tw;
-        for x in 0..w {
-            let i = y * w + x;
-            if mask.get(i) {
-                continue;
+        for x in (0..w - 1).step_by(2) {
+            let mut cell = [(0f32, 0u32); 3];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (x, y) = (x + dx, y + dy);
+                let i = y * w + x;
+                if !mask.get(i) {
+                    let v = (raw[i] as f32 - clip.mlv.black as f32) * scale;
+                    let c = &mut cell[(x & 1) + (y & 1)];
+                    c.0 += (v * gain[x & 7]).min(white) / white;
+                    c.1 += 1;
+                }
             }
-            let v = (raw[i] as f32 - clip.mlv.black as f32) * scale;
-            let cell = &mut sums[row + x * tw / w][(x & 1) + (y & 1)];
-            cell.0 += (v * gain[x & 7]).min(white) / white;
-            cell.1 += 1;
+            for c in 0..3 {
+                // A repaired pixel takes its neighbour's value.
+                if cell[c].1 > 0 {
+                    last[c] = cell[c].0 / cell[c].1 as f32;
+                }
+            }
+            let sum = &mut sums[row + x * tw / w];
+            sum.0.iter_mut().zip(develop.balance(last)).for_each(|(s, v)| *s += v);
+            sum.1 += 1;
         }
     }
 
-    let look = clip.default_look();
-    let develop = Develop::new(clip, &look);
     let mut rgba = Vec::with_capacity(tw * th * 4);
     let mut last = [0f32; 3];
-    for cell in &sums {
-        for c in 0..3 {
-            if cell[c].1 > 0 {
-                last[c] = cell[c].0 / cell[c].1 as f32;
-            }
+    for (sum, n) in &sums {
+        if *n > 0 {
+            last = sum.map(|v| v / *n as f32);
         }
-        rgba.extend(develop.pixel(last));
+        rgba.extend(develop.finish(last));
         rgba.push(255);
     }
     Ok(Thumbnail { width: tw as u32, height: th as u32, rgba })
@@ -90,18 +101,21 @@ impl Develop {
         Develop { gains: t.gains, matrix: t.matrix, exposure, top, norm: 1.0 / shoulder(top * exposure.max(1.0)) }
     }
 
-    fn pixel(&self, raw: [f32; 3]) -> [u8; 3] {
+    fn balance(&self, raw: [f32; 3]) -> [f32; 3] {
         let c: [f32; 3] = std::array::from_fn(|i| raw[i] * self.gains[i]);
         let clip = raw.map(|v| {
             let t = ((v - 0.90) / 0.09).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         });
         let gone = clip.iter().copied().fold(1.0, f32::min);
-        let c: [f32; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|i| {
             let others = 0.5 * (c[(i + 1) % 3] + c[(i + 2) % 3]);
             let guess = c[i] + (c[i].max(others) - c[i]) * clip[i];
             guess + (self.top - guess) * gone
-        });
+        })
+    }
+
+    fn finish(&self, c: [f32; 3]) -> [u8; 3] {
         std::array::from_fn(|r| {
             let lin = (0..3).map(|k| self.matrix[r * 3 + k] * c[k]).sum::<f32>() * self.exposure;
             let v = (shoulder(lin.max(0.0)) * self.norm).clamp(0.0, 1.0);

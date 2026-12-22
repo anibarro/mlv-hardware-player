@@ -3,10 +3,10 @@
 //! exist anywhere. Its layout is worked out in advance, so that a player can
 //! ask for any part of it, and frames are developed when they are asked for.
 
-use crate::gpu::{self, Gpu};
+use crate::decode::Frame;
+use crate::gpu::{self, Gpu, Pending};
 use crate::player::{Clip, Decoder};
 use crate::settings::{Fixes, Look};
-use crate::yuv;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -199,10 +199,16 @@ impl Layout {
 
 // ------------------------------------------------------------------ pictures
 
+/// Pictures in the works at the same time.
+const AHEAD: usize = 3;
+
 struct Developer {
     gpu: Gpu,
     decoder: Decoder,
     ready: Arc<(Mutex<u64>, Condvar)>,
+    /// Started ahead of the reader, so that the graphics card is busy while
+    /// finished pictures are being sent.
+    started: VecDeque<(usize, Pending)>,
     /// The latest few, because players read in pieces and sometimes twice.
     recent: VecDeque<(usize, Arc<Vec<u8>>)>,
 }
@@ -235,6 +241,15 @@ impl Virtual {
         false
     }
 
+    pub fn fps(&self) -> f64 {
+        self.clip.mlv.fps
+    }
+
+    /// Where frames `from..to` are.
+    pub fn frame_bytes(&self, from: usize, to: usize) -> Range<u64> {
+        self.layout.starts[from]..self.layout.starts[to]
+    }
+
     pub fn release(&self) {
         *self.developer.lock().unwrap() = None;
     }
@@ -251,43 +266,63 @@ impl Virtual {
                 *r.0.lock().unwrap() += 1;
                 r.1.notify_all();
             });
-            *slot = Some(Developer { gpu, decoder, ready, recent: VecDeque::new() });
+            *slot = Some(Developer { gpu, decoder, ready, started: VecDeque::new(), recent: VecDeque::new() });
         }
         let d = slot.as_mut().unwrap();
         if let Some((_, p)) = d.recent.iter().find(|(i, _)| *i == index) {
             return Ok(p.clone());
         }
         d.decoder.request(index, true, false);
-        let frame = loop {
-            let seen = *d.ready.0.lock().unwrap();
-            if let Some(f) = d.decoder.get(index) {
-                break f;
+        // After a jump, what was started for the old position is of no use.
+        while d.started.front().is_some_and(|(i, _)| *i != index) {
+            let (_, p) = d.started.pop_front().unwrap();
+            d.gpu.finish_i420(p)?;
+        }
+        if d.started.is_empty() {
+            let frame = loop {
+                let seen = *d.ready.0.lock().unwrap();
+                if let Some(f) = d.decoder.get(index) {
+                    break f;
+                }
+                let count = d.ready.0.lock().unwrap();
+                drop(d.ready.1.wait_while(count, |c| *c == seen).unwrap());
+            };
+            match frame {
+                Ok(f) => self.start(d, &f),
+                Err(e) => log::warn!("{e}"),
             }
-            let count = d.ready.0.lock().unwrap();
-            drop(d.ready.1.wait_while(count, |c| *c == seen).unwrap());
-        };
-        let (w, h) = self.size;
-        let picture = match frame {
-            Ok(f) => {
-                d.gpu.upload(&f);
-                d.gpu.develop(&self.clip, &f, &Fixes::default());
-                Arc::new(yuv::i420(&d.gpu.render_image(&self.clip, &self.look, w, h)?, w as usize, h as usize, true))
+        }
+        let mut next = d.started.back().map_or(index, |(i, _)| *i) + 1;
+        while d.started.len() < AHEAD && next < self.clip.mlv.frames.len() {
+            let Some(Ok(f)) = d.decoder.get(next) else { break };
+            self.start(d, &f);
+            next += 1;
+        }
+        let picture = match d.started.front() {
+            Some((i, _)) if *i == index => {
+                let (_, p) = d.started.pop_front().unwrap();
+                Arc::new(d.gpu.finish_i420(p)?)
             }
             // Hold the picture over a damaged frame.
-            Err(e) => {
-                log::warn!("{e}");
-                d.recent.back().map(|(_, p)| p.clone()).unwrap_or_else(|| {
-                    let mut black = vec![16; self.layout.picture as usize];
-                    black[(w * h) as usize..].fill(128);
-                    Arc::new(black)
-                })
-            }
+            _ => d.recent.back().map(|(_, p)| p.clone()).unwrap_or_else(|| {
+                let (w, h) = self.size;
+                let mut black = vec![16; self.layout.picture as usize];
+                black[w as usize * h as usize..].fill(128);
+                Arc::new(black)
+            }),
         };
         d.recent.push_back((index, picture.clone()));
         if d.recent.len() > 4 {
             d.recent.pop_front();
         }
         Ok(picture)
+    }
+
+    fn start(&self, d: &mut Developer, f: &Frame) {
+        d.gpu.upload(f);
+        d.gpu.develop(&self.clip, f, &Fixes::default());
+        let p = d.gpu.start_i420(&self.clip, &self.look, self.size.0, self.size.1, true);
+        d.started.push_back((f.index, p));
     }
 
     /// Writes part of the file.

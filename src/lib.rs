@@ -24,7 +24,6 @@ pub mod settings;
 pub mod stream;
 pub mod synth;
 pub mod thumbnail;
-pub mod yuv;
 
 /// COM class of the thumbnail maker in `explorer/`.
 pub const EXPLORER_CLASS: u128 = 0x6e1d3b52_8a0c_4f3e_9b57_2c4d61f0a9e7;
