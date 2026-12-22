@@ -87,7 +87,10 @@ pub struct Mlv {
     pub raw_height: u32,
     pub bits: u32,
     pub black: i32,
+    /// Where the sensor clips. Starts as `file_white`, and is lowered when the
+    /// frames show that they clip earlier.
     pub white: i32,
+    pub file_white: i32,
     pub compression: Compression,
     pub fps: f64,
     pub audio: Option<AudioFormat>,
@@ -215,6 +218,7 @@ impl Mlv {
             bits: 0,
             black: 0,
             white: 0,
+            file_white: 0,
             compression: Compression::None,
             fps: 0.0,
             audio: None,
@@ -418,6 +422,7 @@ impl Mlv {
             self.black = 2048 >> (14 - self.bits.min(14));
             self.white = 15000 >> (14 - self.bits.min(14));
         }
+        self.file_white = self.white;
         if !(1.0..=1000.0).contains(&self.fps) {
             self.warnings.push("Frame rate missing, playing at 23.976 fps".into());
             self.fps = 24000.0 / 1001.0;
@@ -436,8 +441,14 @@ impl Mlv {
     /// Multiplier that brings stored values to a common 14-bit scale.
     pub fn scale14(&self) -> f32 {
         if self.curve.is_some() || self.compression == Compression::Lj92 {
-            // Lossless modes keep 14-bit levels and just use fewer of them.
-            if self.white > 16383 { 0.25 } else { 1.0 }
+            // Lossless modes usually keep the 14-bit black level (1024 or 2048)
+            // and just use fewer levels above it. Some scale everything down,
+            // black included.
+            match self.file_white {
+                16384.. => 0.25,
+                1..4096 if self.black < 700 => 2f32.powi(13 - self.file_white.ilog2() as i32),
+                _ => 1.0,
+            }
         } else {
             2f32.powi(14 - self.bits as i32)
         }

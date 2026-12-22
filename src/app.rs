@@ -98,7 +98,8 @@ fn facts(c: &Clip) -> Vec<(&'static str, String)> {
         crate::mlv::Compression::Lj92 => format!("lossless, about {} bit", ((m.white - m.black) as f32).log2().ceil()),
         _ => format!("{} bit uncompressed", m.bits),
     };
-    v.push(("Raw", format!("{packing}, black {}, white {}", m.black, m.white)));
+    let white = if m.white == m.file_white { String::new() } else { format!(" (the file says {})", m.file_white) };
+    v.push(("Raw", format!("{packing}, black {}, white {}{white}", m.black, m.white)));
     let missing = m.duration_slots() as usize - m.frames.len();
     let dropped = if missing > 0 { format!(", {missing} dropped") } else { String::new() };
     v.push(("Length", format!("{} at {:.3} fps, {} frames{dropped}", time_text(m.duration_slots() as f64 / m.fps), m.fps, m.frames.len())));

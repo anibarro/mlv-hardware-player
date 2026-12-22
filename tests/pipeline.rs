@@ -107,6 +107,11 @@ fn every_storage_format_gives_the_same_picture() {
         println!("{bits} bit: {p:.1}");
         assert!(p > least, "{bits} bit: {p}");
     }
+    // Lossless with everything scaled down, as on the EOS 1100D.
+    let clip = dir.clip(&Spec { bits: 10, ..base });
+    assert_eq!(clip.mlv.scale14(), 16.0);
+    let p = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 2), &want);
+    assert!(p > 45.0, "10 bit lossless: {p}");
 }
 
 #[test]
@@ -139,7 +144,41 @@ fn stripe_gains_are_measured() {
     for (got, want) in clip.analysis.stripes.iter().zip(synth::STRIPE_GAIN) {
         assert!((got - want).abs() < 0.004, "{:?}", clip.analysis.stripes);
     }
-    assert!(!dir.clip(&Spec { noise: 3.0, ..plain() }).analysis.stripes_needed);
+    // Coarse levels must not look like stripes.
+    for bits in [14, 12, 10] {
+        for lossless in [true, false] {
+            let a = dir.clip(&Spec { noise: 3.0, bits, lossless, ..plain() }).analysis;
+            assert!(!a.stripes_needed, "{bits} bit: {:?}", a.stripes);
+        }
+    }
+}
+
+#[test]
+fn blown_areas_stay_white() {
+    let dir = Temp::new("white");
+    // The brightest patch of the grey ramp is far beyond clipping.
+    let corner = |clip: &Clip| {
+        let look = clip.default_look();
+        let img = render(clip, &Fixes::default(), &look, 1);
+        let (w, h) = (clip.mlv.width as usize, clip.mlv.height as usize);
+        let i = ((h - 10) * w + w - 5) * 4;
+        [img[i], img[i + 1], img[i + 2]]
+    };
+    for (range, bits, lossless) in [(12952, 14, true), (2885, 14, true), (1443, 14, true), (180, 14, true), (12952, 12, false), (12952, 10, false)] {
+        for noise in [0.0, 3.0] {
+            // Header levels as seen in EOS M clips, 1 / 0.815.
+            let s = Spec { range, bits, lossless, noise, white_error: if range < 9000 { 1.2266 } else { 1.0 }, ..plain() };
+            let clip = dir.clip(&s);
+            let real = (2048 + range as i32) >> (14 - bits);
+            assert!((clip.mlv.white - real).abs() <= 1, "{} instead of {real}", clip.mlv.white);
+            let c = corner(&clip);
+            let (lo, hi) = (c.iter().min().unwrap(), c.iter().max().unwrap());
+            assert!(*lo > 240 && hi - lo <= 3, "range {range}, {bits} bit: {c:?}");
+        }
+    }
+    // Too far off to be the sensor's limit.
+    let s = Spec { range: 1443, white_error: 3.0, ..plain() };
+    assert_eq!(dir.clip(&s).mlv.white, dir.clip(&s).mlv.file_white);
 }
 
 #[test]

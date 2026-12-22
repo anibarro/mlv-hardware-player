@@ -5,7 +5,8 @@ use mlvplay::synth::{Spec, write};
 const HELP: &str = "usage: mlv-synth OUT.MLV [option=value ...]
   size=1736x976  raw=1808x1190  pan=64,100  camera=80000331  bits=10|12|14
   lossless=1  frames=48  fps=23976/1000  audio=1  focus=1  stripes=0  hot=40
-  noise=3  dual_iso=1 (ratio)  sampling=3,3  split=0 (frames per file)";
+  noise=3  dual_iso=1 (ratio)  sampling=3,3  split=0 (frames per file)
+  range=12952 (levels above black)  white_error=1 (header against real)";
 
 fn pair<T: std::str::FromStr>(v: &str, sep: char) -> Option<(T, T)> {
     let (a, b) = v.split_once(sep)?;
@@ -30,6 +31,8 @@ fn set(s: &mut Spec, key: &str, v: &str) -> Option<()> {
         "dual_iso" => s.dual_iso = v.parse().ok()?,
         "sampling" => s.sampling = pair(v, ',')?,
         "split" => s.split = v.parse().ok()?,
+        "range" => s.range = v.parse().ok()?,
+        "white_error" => s.white_error = v.parse().ok()?,
         _ => return None,
     }
     Some(())

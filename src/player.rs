@@ -23,7 +23,10 @@ pub struct Clip {
 
 impl Clip {
     pub fn open(path: &Path) -> Result<Clip, String> {
-        let mlv = Mlv::open(path)?;
+        let mut mlv = Mlv::open(path)?;
+        if let Some(white) = analysis::white_level(&mlv) {
+            mlv.white = white;
+        }
         let model = mlv.meta.camera_model;
         // crop_rec line-skips differently from plain 720p, which decides the
         // focus pixel layout for short frames.
@@ -38,7 +41,7 @@ impl Clip {
         }
         let analysis = analysis::analyse(&mlv, &mask)?;
         let camera = Camera::find(model);
-        let as_shot = mlv.wb.as_ref().and_then(|w| color::as_shot(camera, w));
+        let as_shot = mlv.wb.as_ref().and_then(|w| color::as_shot(camera, w, analysis.auto_wb));
         let dark = if mlv.dark.is_some() { decode::dark_frame(&mlv, &mlv).ok() } else { None };
         Ok(Clip { mlv, camera, analysis, focus, dark, as_shot })
     }

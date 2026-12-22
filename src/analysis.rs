@@ -32,6 +32,8 @@ struct Image {
     w: usize,
     h: usize,
     white: i32,
+    /// Distance between recorded levels.
+    step: f32,
 }
 
 impl Image {
@@ -43,8 +45,64 @@ impl Image {
             w: m.width as usize,
             h: m.height as usize,
             white: ((m.white - m.black) as f32 * k) as i32,
+            step: k.max(1.0),
         }
     }
+}
+
+/// Finds the level where the sensor clips, if that is below the white level in
+/// the file. Some lossless modes with fewer bits record one that is never
+/// reached, which would leave blown areas pink.
+///
+/// Clipped pixels pile up on the highest level, while the brightest parts of
+/// an ordinary picture thin out towards it.
+pub fn white_level(m: &Mlv) -> Option<i32> {
+    const FRAMES: usize = 9;
+    let n = m.frames.len();
+    let mut picks: Vec<usize> = (0..FRAMES).map(|i| i * (n - 1) / (FRAMES - 1)).collect();
+    picks.dedup();
+    let (w, h) = (m.width as usize, m.height as usize);
+    let count = |i: usize| {
+        let mut hist = vec![0u32; 1 << 16];
+        let raw = decode_frame(m, i).ok()?.to_u16(w * h);
+        // Greens, which clip first in most light.
+        for (y, row) in raw.chunks_exact(w).enumerate() {
+            row[(y + 1) % 2..].iter().step_by(2).for_each(|&v| hist[v as usize] += 1);
+        }
+        Some(hist)
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut hist = vec![0u32; 1 << 16];
+    for batch in picks.chunks(threads) {
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = batch.iter().map(|&i| s.spawn(move || count(i))).collect();
+            for one in jobs.into_iter().filter_map(|j| j.join().ok()?) {
+                hist.iter_mut().zip(one).for_each(|(a, b)| *a += b);
+            }
+        });
+    }
+    clip_level(&hist, m.black, m.white)
+}
+
+fn clip_level(hist: &[u32], black: i32, white: i32) -> Option<i32> {
+    // Enough to rule out a few odd pixels.
+    const LEAST: u32 = 30;
+    let range = white - black;
+    let mut above = 0;
+    let top = (0..hist.len()).rev().find(|&v| {
+        above += hist[v];
+        above >= LEAST
+    })? as i32;
+    // Close to the recorded level, that one is as good. Far below, it is more
+    // likely something odd in the picture than the sensor.
+    if top > white - range / 50 || top < black + range / 2 {
+        return None;
+    }
+    let band = range / 500 + 1;
+    let sum = |from: i32| hist[from as usize..(from + band) as usize].iter().sum::<u32>();
+    let pile: u32 = hist[(top - band + 1) as usize..].iter().sum();
+    let below = (2..=10).map(|i| sum(top + 1 - i * band)).max()?;
+    (pile > 4 * below.max(LEAST / 4)).then_some(top)
 }
 
 /// Runs on a few frames spread over the clip. `focus` marks pixels that are
@@ -102,7 +160,7 @@ fn stripes(img: &Image) -> ([f32; 8], bool) {
     let mut seed = 1u32;
     let mut dither = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        (seed >> 22) as f32 / 1024.0 - 0.5
+        ((seed >> 22) as f32 / 1024.0 - 0.5) * img.step
     };
     let bright = (img.white as f32 / 1.1) as i32;
     for y in (0..img.h.saturating_sub(1)).step_by(2) {
@@ -296,4 +354,25 @@ fn auto_wb(m: &Mlv, img: &Image, dual: Option<DualIso>) -> (f32, f32) {
     let neutral = [mean(&rg).exp() as f64, 1.0, mean(&bg).exp() as f64];
     let (k, t) = color::kelvin_from_neutral(cam, neutral);
     (k.clamp(2500.0, 9000.0) as f32, t.clamp(-20.0, 20.0) as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_is_told_from_bright_areas() {
+        let hist = |f: &dyn Fn(f32) -> f32| -> Vec<u32> { (0..5000).map(|v| f(v as f32) as u32).collect() };
+        let bell = |v: f32, at: f32, sd: f32, n: f32| n * (-((v - at) / sd).powi(2) / 2.0).exp();
+        // An evenly lit bright wall that doesn't clip, on top of a wide spread.
+        let wall = hist(&|v| bell(v, 3300.0, 12.0, 4000.0) + bell(v, 2500.0, 200.0, 900.0));
+        assert_eq!(clip_level(&wall, 2047, 3817), None);
+        // The same, cut off where the sensor clips.
+        let mut clipped = hist(&|v| if v < 3490.0 { bell(v, 2500.0, 400.0, 900.0) } else { 0.0 });
+        clipped[3490] = 9000;
+        assert_eq!(clip_level(&clipped, 2047, 3817), Some(3490));
+        // Already right.
+        assert_eq!(clip_level(&clipped, 2047, 3495), None);
+        assert_eq!(clip_level(&[0; 5000], 2047, 3817), None);
+    }
 }

@@ -107,8 +107,12 @@ pub fn kelvin_from_neutral(cam: &Camera, n: [f64; 3]) -> (f64, f64) {
     (bk, bt)
 }
 
-/// White balance recorded by the camera, if it says anything definite.
-pub fn as_shot(cam: &Camera, wb: &WhiteBalance) -> Option<(f32, f32)> {
+/// White balance recorded by the camera, if it says anything definite. `guess`
+/// is an estimate from the picture, to tell whether automatic gains make sense.
+pub fn as_shot(cam: &Camera, wb: &WhiteBalance, guess: (f32, f32)) -> Option<(f32, f32)> {
+    // The gains are the camera's response to white, not multipliers.
+    let gains = wb.gains.map(|g| g as f64 / 1024.0);
+    let plausible = gains.iter().all(|g| (0.06..=16.0).contains(g));
     let k = match wb.mode {
         1 => 5200.0,
         2 => 6000.0,
@@ -117,11 +121,22 @@ pub fn as_shot(cam: &Camera, wb: &WhiteBalance) -> Option<(f32, f32)> {
         5 => 6000.0,
         8 => 7000.0,
         9 if (1500..=15000).contains(&wb.kelvin) => wb.kelvin as f32,
-        6 if wb.gains.iter().all(|g| (128..=16384).contains(g)) => {
-            let (k, t) = kelvin_from_neutral(cam, wb.gains.map(|g| 1024.0 / g as f64));
+        6 if plausible => {
+            let (k, t) = kelvin_from_neutral(cam, gains);
             return Some((k as f32, t as f32));
         }
-        _ => return None, // automatic
+        0 if plausible => {
+            // Many cameras leave an old custom setting here, so the gains have
+            // to agree roughly with the picture: half a stop per channel.
+            let seen = neutral(cam, guess.0 as f64, guess.1 as f64);
+            let off = |c: usize| (gains[c] / gains[1] / seen[c]).log2().abs();
+            if off(0) > 0.5 || off(2) > 0.5 {
+                return None;
+            }
+            let (k, t) = kelvin_from_neutral(cam, gains);
+            return Some((k as f32, t as f32));
+        }
+        _ => return None,
     };
     Some((k, 0.0))
 }
@@ -156,6 +171,19 @@ mod tests {
             let (k2, t2) = kelvin_from_neutral(cam, neutral(cam, k, t));
             assert!((k2 / k - 1.0).abs() < 0.01 && (t2 - t).abs() < 1.0, "{k} {t} -> {k2} {t2}");
         }
+    }
+
+    #[test]
+    fn recorded_gains() {
+        let wb = |mode, gains| WhiteBalance { mode, kelvin: 5200, gains };
+        // An EOS 6D on automatic, in daylight.
+        let cam = Camera::find(0x8000_0302);
+        let (k, t) = as_shot(cam, &wb(0, [496, 1024, 616]), (6372.0, 20.0)).unwrap();
+        assert!((4800.0..6000.0).contains(&k) && t.abs() < 20.0, "{k} {t}");
+        assert_eq!(as_shot(cam, &wb(6, [496, 1024, 616]), (3000.0, 0.0)), Some((k, t)));
+        // Leftovers that have nothing to do with the picture.
+        assert_eq!(as_shot(cam, &wb(0, [228, 1024, 744]), (5500.0, 0.0)), None);
+        assert_eq!(as_shot(cam, &wb(9, [228, 1024, 744]), (3000.0, 0.0)), Some((5200.0, 0.0)));
     }
 
     #[test]

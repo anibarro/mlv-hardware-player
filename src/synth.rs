@@ -15,6 +15,7 @@ pub struct Spec {
     pub raw_height: u32,
     pub pan: (u16, u16),
     pub camera: u32,
+    /// Everything is scaled down to this, black level included.
     pub bits: u32,
     pub lossless: bool,
     pub frames: u32,
@@ -32,6 +33,10 @@ pub struct Spec {
     pub sampling: (u8, u8),
     /// Frames per file, 0 = everything in one.
     pub split: u32,
+    /// Levels between black and clipping, before `bits` is applied.
+    pub range: u32,
+    /// White level in the header, relative to the real one.
+    pub white_error: f32,
     /// Left out of the recording, as if the card had been too slow.
     pub dropped: Vec<u32>,
 }
@@ -57,13 +62,14 @@ impl Default for Spec {
             dual_iso: 1.0,
             sampling: (3, 3),
             split: 0,
+            range: 12952,
+            white_error: 1.0,
             dropped: vec![],
         }
     }
 }
 
 const BLACK: f32 = 2048.0;
-const WHITE: f32 = 15000.0;
 pub const KELVIN: f64 = 5600.0;
 
 struct Rng(u32);
@@ -157,14 +163,15 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
     let neutral = color::neutral(Camera::find(s.camera), KELVIN, 0.0);
     let top = neutral.iter().fold(0f64, |a, &b| a.max(b));
     let t = n as f32 * s.fps.1 as f32 / s.fps.0 as f32;
-    let shift = if s.lossless { 0 } else { 14 - s.bits };
+    let shift = 14 - s.bits;
     let mut rng = Rng(0x9e37_79b9 ^ (n + 1).wrapping_mul(0x0100_0193));
+    let white = BLACK + s.range as f32;
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
             let ch = (x & 1) + (y & 1);
             let light = scene(x as f32, y as f32, w as f32, h as f32, t)[ch] * (neutral[ch] / top) as f32;
-            let mut v = light * (WHITE - BLACK) / s.dual_iso.sqrt();
+            let mut v = light * s.range as f32 / s.dual_iso.sqrt();
             if s.dual_iso > 1.0 && y % 4 >= 2 {
                 v *= s.dual_iso;
             }
@@ -175,11 +182,11 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
                 v = v * 0.45 + 30.0;
             }
             v += BLACK + rng.normal() * s.noise;
-            px.push(v.clamp(0.0, WHITE) as u16);
+            px.push(v.clamp(0.0, white) as u16);
         }
     }
     for &(i, bright) in hot {
-        px[i] = if bright { WHITE as u16 } else { 0 };
+        px[i] = if bright { white as u16 } else { 0 };
     }
     px.iter_mut().for_each(|v| *v >>= shift);
     px
@@ -205,7 +212,7 @@ pub fn write(s: &Spec, path: &Path) -> io::Result<()> {
         mask.add_sensor(&p, s.pan, s.width, s.height);
     }
     let hot = hot_pixels(s);
-    let shift = if s.lossless { 0 } else { 14 - s.bits };
+    let shift = 14 - s.bits;
     let period = 1e6 * s.fps.1 as f64 / s.fps.0 as f64;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
 
@@ -290,7 +297,7 @@ fn header(s: &Spec, part: u16, parts: u16, shift: u32, f: &mut impl Write) -> io
     Block::new(b"RAWI", 1)
         .u16(&[s.width as u16, s.height as u16])
         .u32(&[1, 0, h, w, w * bits / 8, w * h * bits / 8, bits])
-        .u32(&[BLACK as u32 >> shift, WHITE as u32 >> shift, 0, 0, w, h, 0, 0, h, w, 0, 0, 0x0201_0100, 21])
+        .u32(&[BLACK as u32 >> shift, (BLACK + s.range as f32 * s.white_error) as u32 >> shift, 0, 0, w, h, 0, 0, h, w, 0, 0, 0x0201_0100, 21])
         .u32(&[0; 18])
         .u32(&[1100])
         .write(f)?;
