@@ -596,6 +596,10 @@ impl Gpu {
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.paint_into(&mut enc, &slot.view);
+        // Submitted on its own: the software driver of Mesa 23.2 doesn't
+        // wait for the drawing when both are in one command buffer.
+        self.queue.submit([enc.finish()]);
+        let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.to_i420);
