@@ -6,7 +6,9 @@ use mlvplay::color;
 use mlvplay::gpu::{Gpu, headless};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Auto, Curve, Demosaic, Fixes, Look};
+use mlvplay::stream::Virtual;
 use mlvplay::synth::{self, Spec};
+use mlvplay::thumbnail;
 use std::path::PathBuf;
 
 struct Temp(PathBuf);
@@ -246,5 +248,61 @@ fn damaged_files_open_as_far_as_possible() {
     for junk in [&b""[..], b"MLVI", b"RIFF0000000000000000000", &data[..300]] {
         std::fs::write(&p, junk).unwrap();
         assert!(Clip::open(&p).is_err());
+    }
+}
+
+/// The bytes other players see: sizes add up, the index points at clusters,
+/// and any part read on its own equals the same part of the whole.
+#[test]
+fn virtual_file_is_consistent() {
+    let dir = Temp::new("virtual");
+    let spec = Spec { frames: 8, audio: true, dropped: vec![3, 4], ..plain() };
+    let v = Virtual::new(dir.clip(&spec));
+    let read = |a: u64, b: u64| {
+        let mut o = vec![];
+        v.copy(a..b, &mut o).unwrap();
+        o
+    };
+    let all = read(0, v.len());
+    assert_eq!(all.len() as u64, v.len());
+    for (a, b) in [(0, 10), (100, 900), (5, v.len() / 2), (v.len() / 3, v.len() / 3 + 7), (v.len() - 1, v.len())] {
+        assert_eq!(read(a, b), all[a as usize..b as usize], "{a}..{b}");
+    }
+
+    // Every number in the file is stored in eight bytes after its size.
+    let number = |b: &[u8]| u64::from_be_bytes(b[..8].try_into().unwrap());
+    let segment = all.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).unwrap() + 12;
+    assert_eq!(number(&all[segment - 8..]) & !(0xff << 56), (all.len() - segment) as u64);
+    let cues = all.windows(4).position(|w| w == [0x1c, 0x53, 0xbb, 0x6b]).unwrap() + 12;
+    let end = cues + (number(&all[cues - 8..]) & !(0xff << 56)) as usize;
+    let mut found = 0;
+    for i in cues..end - 9 {
+        if all[i] == 0xf1 && all[i + 1] == 1 && all[i + 8] == 8 {
+            let at = segment + number(&all[i + 9..]) as usize;
+            assert_eq!(all[at..at + 4], [0x1f, 0x43, 0xb6, 0x75]);
+            found += 1;
+        }
+    }
+    assert_eq!(found, 6);
+}
+
+#[test]
+fn thumbnail_matches_the_player() {
+    let dir = Temp::new("thumbnail");
+    for spec in [plain(), Spec { sampling: (3, 5), ..plain() }, Spec { dual_iso: 4.0, frames: 3, ..plain() }] {
+        let clip = dir.clip(&spec);
+        let t = thumbnail::render(&clip, 1, 160).unwrap();
+        let (w, h) = clip.display_size();
+        assert_eq!(t.width.max(t.height), 160);
+        assert!((t.width as f32 / t.height as f32 / (w / h) - 1.0).abs() < 0.02);
+        let (_, device, queue) = headless().unwrap();
+        let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_clip(&clip).unwrap();
+        let f = clip.decode(1).unwrap();
+        gpu.upload(&f);
+        gpu.develop(&clip, &f, &Fixes::default());
+        let full = gpu.render_image(&clip, &clip.default_look(), t.width, t.height).unwrap();
+        let db = psnr(&t.rgba, &full);
+        assert!(db > 24.0, "{db} for {spec:?}");
     }
 }

@@ -31,12 +31,21 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - if: ${{ !matrix.skip_tests }}
         run: cargo test --release --locked --target ${{ matrix.target }} -- ${{ matrix.test_args }}
+      - if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p mlv-explorer
+          cargo test --release --locked --target ${{ matrix.target }} -p mlv-explorer
       - name: Collect
         shell: bash
         run: |
           mkdir dist
           cp README.md LICENSE dist/
           cp target/${{ matrix.target }}/release/mlv-player${{ matrix.exe }} dist/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/${{ matrix.target }}/release/mlv_explorer.dll scripts/Install.cmd dist/
+          else
+            cp scripts/*.lua dist/
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: mlv-player-${{ matrix.name }}

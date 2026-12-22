@@ -23,7 +23,10 @@ pub struct Clip {
 
 impl Clip {
     pub fn open(path: &Path) -> Result<Clip, String> {
-        let mut mlv = Mlv::open(path)?;
+        Clip::from_mlv(Mlv::open(path)?)
+    }
+
+    pub fn from_mlv(mut mlv: Mlv) -> Result<Clip, String> {
         if let Some(white) = analysis::white_level(&mlv) {
             mlv.white = white;
         }

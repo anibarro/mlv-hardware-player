@@ -3,7 +3,7 @@
 use mlvplay::gpu::{self, Gpu};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Demosaic, Fixes, Look};
-use mlvplay::{app, lut};
+use mlvplay::{app, lut, stream, thumbnail, yuv};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -16,6 +16,12 @@ usage: mlv-player [FILE.MLV]            open the player
        mlv-player --y4m FILE [> out]    decode to a YUV4MPEG2 stream, for
                                         'mlv-player --y4m a.MLV | vlc -'
        mlv-player --bench FILE          measure decoding and GPU speed
+       mlv-player --serve FILE          print an address where other players on
+                                        this computer can open the clip
+       mlv-player --thumbnail OUT.png FILE
+       mlv-player --install | --uninstall [--quiet]
+                                        Windows: open clips with a double click,
+                                        show thumbnails, support mpv and VLC
 
 options for the commands above:
   --no-fixes            leave sensor defects in
@@ -38,6 +44,7 @@ struct Args {
     dark: Option<PathBuf>,
     lut: Option<PathBuf>,
     width: Option<u32>,
+    quiet: bool,
     fixes: Fixes,
     look: Look,
 }
@@ -52,12 +59,13 @@ fn parse() -> Result<Args, String> {
             v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
         }
         match name.as_str() {
-            "--info" | "--y4m" | "--bench" | "--help" | "-h" | "--version" => a.command = Some(name),
-            "--snapshot" => {
+            "--info" | "--y4m" | "--bench" | "--serve" | "--serve-here" | "--install" | "--uninstall" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--snapshot" | "--thumbnail" => {
                 a.out = Some(value()?.into());
                 a.command = Some(name);
             }
             "--frame" => a.frame = num(value()?)?,
+            "--quiet" => a.quiet = true,
             "--no-fixes" => a.fixes.enabled = false,
             "--pattern-noise" => a.fixes.pattern_noise = true,
             "--chroma-smooth" => {
@@ -74,11 +82,17 @@ fn parse() -> Result<Args, String> {
                     _ => return Err("--demosaic takes bilinear, malvar or rcd".into()),
                 }
             }
+            "--write-to" => a.out = Some(value()?.into()),
             "--dark" => a.dark = Some(value()?.into()),
             "--lut" => a.lut = Some(value()?.into()),
             "--exposure" => a.look.exposure = num(value()?)?,
             "--width" => a.width = Some(num::<u32>(value()?)?.clamp(16, 8192)),
             _ if name.starts_with("--") => return Err(format!("unknown option {name}")),
+            // VLC's scripts only have the address form of a path.
+            _ if name.starts_with("file:///") => {
+                let p = stream::unpercent(&name[if cfg!(windows) { 8 } else { 7 }..]);
+                a.file = Some(p.into());
+            }
             _ => a.file = Some(arg.into()),
         }
     }
@@ -99,12 +113,16 @@ fn main() {
             println!("mlv-player {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some(c @ ("--install" | "--uninstall")) => setup(c == "--install", a.quiet),
         Some(c) => {
             let file = a.file.as_deref().ok_or("no clip given")?;
             match c {
                 "--info" => info(file),
                 "--snapshot" => snapshot(&a, file),
                 "--y4m" => y4m(&a, file),
+                "--serve" => serve(&a, file),
+                "--serve-here" => serve_here(file),
+                "--thumbnail" => thumbnail(&a, file),
                 _ => bench(&a, file),
             }
         }
@@ -189,12 +207,14 @@ fn y4m(a: &Args, file: &Path) -> Result<(), String> {
     let fps = (o.clip.mlv.fps * 1000.0).round() as u32;
     let io = |e: std::io::Error| e.to_string();
     writeln!(out, "YUV4MPEG2 W{w} H{h} F{fps}:1000 Ip A1:1 C420mpeg2").map_err(io)?;
+    // The stream can't name its matrix, so use the one players assume for the
+    // size: BT.709 for HD and BT.601 for anything smaller.
     let mut last = None;
     for slot in 0..o.clip.mlv.duration_slots() {
         let i = o.clip.mlv.frame_at_slot(slot);
         if last.as_ref().is_none_or(|(n, _)| *n != i) {
             match o.render(i) {
-                Ok(img) => last = Some((i, yuv420(&img, w, h))),
+                Ok(img) => last = Some((i, yuv::i420(&img, w, h, h > 576))),
                 Err(e) => eprintln!("{e}"), // repeat the previous picture
             }
         }
@@ -208,38 +228,6 @@ fn y4m(a: &Args, file: &Path) -> Result<(), String> {
         }
     }
     out.flush().map_err(io)
-}
-
-/// Limited range. The stream can't name its matrix, so use the one players
-/// assume for the size: BT.709 for HD and BT.601 for anything smaller.
-fn yuv420(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut o = Vec::with_capacity(w * h * 3 / 2);
-    let [ky, kb, kr] = if h > 576 {
-        [[0.18259, 0.61423, 0.06201], [-0.10064, -0.33857, 0.43922], [0.43922, -0.39894, -0.04027]]
-    } else {
-        [[0.25679, 0.50413, 0.09791], [-0.14822, -0.29099, 0.43922], [0.43922, -0.36779, -0.07143]]
-    };
-    let px = |x: usize, y: usize| {
-        let p = &rgba[(y * w + x) * 4..];
-        [p[0] as f32, p[1] as f32, p[2] as f32]
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let [r, g, b] = px(x, y);
-            o.push((16.5 + ky[0] * r + ky[1] * g + ky[2] * b) as u8);
-        }
-    }
-    for k in [kb, kr] {
-        for y in (0..h).step_by(2) {
-            for x in (0..w).step_by(2) {
-                // Sited between the rows, on the left column.
-                let (a, b) = (px(x, y), px(x, y + 1));
-                let v: f32 = (0..3).map(|c| k[c] * (a[c] + b[c]) * 0.5).sum();
-                o.push((128.5 + v) as u8);
-            }
-        }
-    }
-    o
 }
 
 fn bench(a: &Args, file: &Path) -> Result<(), String> {
@@ -264,4 +252,82 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     let gpu = t.elapsed().as_secs_f64() / count as f64;
     println!("upload and develop: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
     Ok(())
+}
+
+/// Starts a copy of this program that outlives it, and passes on its address.
+fn serve(a: &Args, file: &Path) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    keep_output_private();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--serve-here").arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).map_err(|e| e.to_string())?;
+    let line = line.trim();
+    if !line.starts_with("http") {
+        return Err(if line.is_empty() { "the clip could not be opened".into() } else { line.into() });
+    }
+    match &a.out {
+        Some(p) => std::fs::write(p, line).map_err(|e| e.to_string()),
+        None => {
+            println!("{line}");
+            Ok(())
+        }
+    }
+}
+
+fn serve_here(file: &Path) -> Result<(), String> {
+    match stream::Server::open(file) {
+        Ok(s) => {
+            println!("{}", s.url());
+            s.run();
+        }
+        Err(e) => println!("{e}"),
+    }
+    Ok(())
+}
+
+/// Whoever started this program waits until its output is closed, so the copy
+/// that stays behind must not inherit it.
+#[cfg(windows)]
+fn keep_output_private() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+    }
+    const INHERIT: u32 = 1;
+    for which in [-10i32, -11, -12] {
+        // SAFETY: plain Win32 calls; a missing handle just makes the second fail.
+        unsafe { SetHandleInformation(GetStdHandle(which as u32), INHERIT, 0) };
+    }
+}
+
+fn thumbnail(a: &Args, file: &Path) -> Result<(), String> {
+    let clip = Clip::open(file)?;
+    let t = thumbnail::render(&clip, thumbnail::best_frame(&clip), a.width.unwrap_or(1024))?;
+    app::save_png(a.out.as_deref().unwrap(), &t.rgba, t.width, t.height)
+}
+
+#[cfg(windows)]
+fn setup(install: bool, quiet: bool) -> Result<(), String> {
+    use mlvplay::install;
+    let r = if install { install::install() } else { install::uninstall() };
+    if quiet {
+        return r.map(|text| println!("{text}"));
+    }
+    let (level, text) = match &r {
+        Ok(t) => (rfd::MessageLevel::Info, t.clone()),
+        Err(e) => (rfd::MessageLevel::Error, format!("That didn't work: {e}")),
+    };
+    rfd::MessageDialog::new().set_level(level).set_title("MLV Player").set_description(text).show();
+    r.map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn setup(_: bool, _: bool) -> Result<(), String> {
+    Err("this option is for Windows".into())
 }
