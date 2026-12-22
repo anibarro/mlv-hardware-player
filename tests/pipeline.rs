@@ -1,0 +1,211 @@
+//! End to end: write a synthetic clip, play it through the GPU, compare with
+//! the scene it was made from. Needs a Vulkan, Metal or DirectX 12 device; a
+//! software one such as llvmpipe or WARP is fine.
+
+use mlvplay::color;
+use mlvplay::gpu::{Gpu, headless};
+use mlvplay::player::Clip;
+use mlvplay::settings::{Auto, Curve, Demosaic, Fixes, Look};
+use mlvplay::synth::{self, Spec};
+use std::path::PathBuf;
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let d = std::env::temp_dir().join(format!("mlvplay-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Temp(d)
+    }
+    fn clip(&self, s: &Spec) -> Clip {
+        let p = self.0.join("T.MLV");
+        synth::write(s, &p).unwrap();
+        Clip::open(&p).unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Small frames, no defects and no noise.
+fn plain() -> Spec {
+    Spec {
+        width: 640,
+        height: 360,
+        frames: 3,
+        audio: false,
+        focus_pixels: false,
+        hot_pixels: 0,
+        noise: 0.0,
+        ..Spec::default()
+    }
+}
+
+fn linear(clip: &Clip) -> Look {
+    let (kelvin, tint) = clip.white_balance();
+    Look { kelvin, tint, curve: Curve::Linear, rebuild_highlights: false, ..Look::default() }
+}
+
+fn render(clip: &Clip, fixes: &Fixes, look: &Look, index: usize) -> Vec<u8> {
+    let (_, device, queue) = headless().expect("a graphics device");
+    let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+    gpu.set_clip(clip).unwrap();
+    let f = clip.decode(index).unwrap();
+    gpu.upload(&f);
+    gpu.develop(clip, &f, fixes);
+    gpu.render_image(clip, look, clip.mlv.width, clip.mlv.height).unwrap()
+}
+
+/// What `render` with the linear look would give for a perfect camera.
+fn truth(s: &Spec, clip: &Clip, index: u32) -> Vec<u8> {
+    let look = linear(clip);
+    let m = color::transform(clip.camera, look.kelvin as f64, look.tint as f64).matrix;
+    let t = index as f32 * s.fps.1 as f32 / s.fps.0 as f32;
+    let dim = 1.0 / s.dual_iso.sqrt();
+    let mut out = vec![];
+    for y in 0..s.height {
+        for x in 0..s.width {
+            let c = synth::scene(x as f32, y as f32, s.width as f32, s.height as f32, t).map(|v| (v * dim).min(1.0));
+            for r in 0..3 {
+                let v: f32 = (0..3).map(|k| m[r * 3 + k] * c[k]).sum();
+                out.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+            out.push(255);
+        }
+    }
+    out
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let se: f64 = a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();
+    10.0 * (255.0 * 255.0 * a.len() as f64 / se.max(1.0)).log10()
+}
+
+#[test]
+fn demosaicing_matches_the_scene() {
+    let s = plain();
+    let dir = Temp::new("demosaic");
+    let clip = dir.clip(&s);
+    let want = truth(&s, &clip, 1);
+    let score = |d| psnr(&render(&clip, &Fixes { demosaic: d, ..Fixes::default() }, &linear(&clip), 1), &want);
+    let (bilinear, malvar, rcd) = (score(Demosaic::Bilinear), score(Demosaic::Malvar), score(Demosaic::Rcd));
+    println!("PSNR: bilinear {bilinear:.1}, malvar {malvar:.1}, rcd {rcd:.1}");
+    assert!(bilinear > 24.0 && malvar > bilinear && rcd > malvar);
+}
+
+#[test]
+fn every_storage_format_gives_the_same_picture() {
+    let base = plain();
+    let dir = Temp::new("formats");
+    let clip = dir.clip(&base);
+    let want = render(&clip, &Fixes::default(), &linear(&clip), 2);
+    for (bits, least) in [(14, 90.0), (12, 50.0), (10, 45.0)] {
+        let clip = dir.clip(&Spec { lossless: false, bits, ..base.clone() });
+        let p = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 2), &want);
+        println!("{bits} bit: {p:.1}");
+        assert!(p > least, "{bits} bit: {p}");
+    }
+}
+
+#[test]
+fn defects_are_repaired() {
+    let dir = Temp::new("defects");
+    let raw = Fixes { enabled: false, ..Fixes::default() };
+    // Focus pixels exist on the EOS M but not on the 5D Mark III.
+    let (eos_m, mark3) = (plain(), Spec { camera: 0x8000_0285, ..plain() });
+    let cases = [
+        ("focus pixels", Spec { focus_pixels: true, ..eos_m }, 10.0),
+        ("hot pixels", Spec { hot_pixels: 60, ..mark3.clone() }, 6.0),
+        ("stripes", Spec { stripes: true, ..mark3 }, 10.0),
+    ];
+    for (name, spec, gain) in cases {
+        let clean = dir.clip(&Spec { focus_pixels: false, hot_pixels: 0, stripes: false, ..spec.clone() });
+        let want = render(&clean, &raw, &linear(&clean), 1);
+        let clip = dir.clip(&spec);
+        let off = psnr(&render(&clip, &raw, &linear(&clip), 1), &want);
+        let on = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
+        println!("{name}: {off:.1} -> {on:.1} dB, {} bad pixels", clip.analysis.bad_pixels.len());
+        assert!(on > off + gain, "{name}: {off:.1} -> {on:.1} dB");
+    }
+}
+
+#[test]
+fn stripe_gains_are_measured() {
+    let dir = Temp::new("stripes");
+    let clip = dir.clip(&Spec { stripes: true, noise: 3.0, ..plain() });
+    assert!(clip.analysis.stripes_needed);
+    for (got, want) in clip.analysis.stripes.iter().zip(synth::STRIPE_GAIN) {
+        assert!((got - want).abs() < 0.004, "{:?}", clip.analysis.stripes);
+    }
+    assert!(!dir.clip(&Spec { noise: 3.0, ..plain() }).analysis.stripes_needed);
+}
+
+#[test]
+fn dual_iso_is_merged() {
+    let dir = Temp::new("diso");
+    let s = Spec { dual_iso: 8.0, noise: 6.0, camera: 0x8000_0285, ..plain() };
+    let clip = dir.clip(&s);
+    let d = clip.analysis.dual_iso.expect("detected");
+    assert!((d.gain / 8.0 - 1.0).abs() < 0.03 && d.offset.abs() < 20.0 && d.dark_row == 0, "{d:?}");
+    let want = truth(&s, &clip, 1);
+    let off = psnr(&render(&clip, &Fixes { dual_iso: Auto::Off, ..Fixes::default() }, &linear(&clip), 1), &want);
+    let on = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
+    println!("dual ISO: {off:.1} -> {on:.1} dB");
+    assert!(on > 28.0 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
+    assert!(dir.clip(&Spec { noise: 6.0, ..plain() }).analysis.dual_iso.is_none());
+}
+
+#[test]
+fn optional_filters_keep_the_picture() {
+    let dir = Temp::new("filters");
+    let s = Spec { noise: 12.0, ..plain() };
+    let clip = dir.clip(&s);
+    let want = truth(&s, &clip, 1);
+    let base = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
+    for (pattern_noise, chroma_smooth) in [(true, 0), (false, 2), (false, 3), (false, 5), (true, 5)] {
+        let f = Fixes { pattern_noise, chroma_smooth, ..Fixes::default() };
+        let p = psnr(&render(&clip, &f, &linear(&clip), 1), &want);
+        println!("pattern {pattern_noise} chroma {chroma_smooth}: {p:.1} (none {base:.1})");
+        assert!(p > base - 4.0, "pattern {pattern_noise} chroma {chroma_smooth}: {p:.1} vs {base:.1}");
+    }
+}
+
+#[test]
+fn split_recordings_and_dropped_frames() {
+    let dir = Temp::new("split");
+    let s = Spec { frames: 10, split: 4, dropped: vec![5, 6], audio: true, lossless: false, ..plain() };
+    let clip = dir.clip(&s);
+    let m = &clip.mlv;
+    assert_eq!((m.frames.len(), m.duration_slots()), (8, 10));
+    assert_eq!(m.slots, [0, 1, 2, 3, 4, 7, 8, 9]);
+    assert_eq!((m.frame_at_slot(6), m.frame_at_slot(7)), (4, 5));
+    let samples = m.read_audio().unwrap().len() / 2;
+    assert!((samples as f64 / 48000.0 - 10.0 / m.fps).abs() < 0.001);
+    // Any part opens the whole recording.
+    assert_eq!(Clip::open(&dir.0.join("T.M01")).unwrap().mlv.frames.len(), 8);
+}
+
+#[test]
+fn damaged_files_open_as_far_as_possible() {
+    let dir = Temp::new("damaged");
+    let p = dir.0.join("T.MLV");
+    let clip = dir.clip(&Spec { frames: 6, ..plain() });
+    let third = clip.mlv.frames[2];
+    let mut data = std::fs::read(&p).unwrap();
+    // Wreck the header of the third frame and cut the file in the last one.
+    let at = third.offset as usize - 32 - 48;
+    assert_eq!(&data[at..at + 4], b"VIDF");
+    data[at..at + 8].fill(0x55);
+    data.truncate(data.len() - 100);
+    std::fs::write(&p, &data).unwrap();
+    let clip = Clip::open(&p).unwrap();
+    assert_eq!(clip.mlv.frames.len(), 4);
+    assert_eq!(clip.mlv.warnings.len(), 2, "{:?}", clip.mlv.warnings);
+
+    for junk in [&b""[..], b"MLVI", b"RIFF0000000000000000000", &data[..300]] {
+        std::fs::write(&p, junk).unwrap();
+        assert!(Clip::open(&p).is_err());
+    }
+}

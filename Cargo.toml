@@ -1,0 +1,30 @@
+[package]
+name = "mlv-player"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Hardware-accelerated player for Magic Lantern MLV raw video"
+default-run = "mlv-player"
+
+[lib]
+name = "mlvplay"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+cpal = "0.18"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "links"] }
+env_logger = { version = "0.11", default-features = false }
+log = "0.4"
+miniz_oxide = "0.8"
+half = "2"
+png = "0.18"
+pollster = "0.4"
+rfd = "0.18"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Raw decoding is far too slow unoptimised to be usable even while developing.
+[profile.dev]
+opt-level = 2

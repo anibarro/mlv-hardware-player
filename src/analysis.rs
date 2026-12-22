@@ -1,0 +1,299 @@
+//! Statistics gathered once per clip: column gain, defective pixels, dual ISO
+//! exposure match and a white balance estimate.
+//!
+//! All levels here are on a 14-bit scale relative to black.
+
+use crate::color;
+use crate::decode::{Frame, decode_frame};
+use crate::focus::Mask;
+use crate::mlv::Mlv;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualIso {
+    /// bright row = gain * dark row + offset
+    pub gain: f32,
+    pub offset: f32,
+    pub dark_row: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    pub stripes: [f32; 8],
+    pub stripes_needed: bool,
+    /// Sensor coordinates.
+    pub bad_pixels: Vec<(u16, u16)>,
+    pub dual_iso: Option<DualIso>,
+    /// Kelvin and tint.
+    pub auto_wb: (f32, f32),
+}
+
+struct Image {
+    px: Vec<i32>,
+    w: usize,
+    h: usize,
+    white: i32,
+}
+
+impl Image {
+    fn new(m: &Mlv, f: &Frame) -> Image {
+        let k = m.scale14();
+        let raw = f.to_u16((m.width * m.height) as usize);
+        Image {
+            px: raw.iter().map(|&v| ((v as i32 - m.black) as f32 * k) as i32).collect(),
+            w: m.width as usize,
+            h: m.height as usize,
+            white: ((m.white - m.black) as f32 * k) as i32,
+        }
+    }
+}
+
+/// Runs on a few frames spread over the clip. `focus` marks pixels that are
+/// already known to be wrong at the pan position of the first frame.
+pub fn analyse(m: &Mlv, focus: &Mask) -> Result<Analysis, String> {
+    let last = m.frames.len() - 1;
+    let mut picks = vec![0, last / 2, last];
+    picks.dedup();
+    // A few unreadable frames shouldn't stop the clip from opening.
+    let frames: Vec<Frame> = std::thread::scope(|s| {
+        let jobs: Vec<_> = picks.iter().map(|&i| s.spawn(move || decode_frame(m, i))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()?.ok()).collect()
+    });
+    let first = match frames.first() {
+        Some(_) => &frames[0],
+        None => return Err(decode_frame(m, 0).err().unwrap_or_else(|| "no readable frames".into())),
+    };
+    let images: Vec<Image> = frames.iter().map(|f| Image::new(m, f)).collect();
+    let img = &images[0];
+
+    let tagged = matches!(m.meta.dual_iso, Some((mode, _)) if mode != 0);
+    let dual_iso = dark_row(m, first, if tagged { 1.25 } else { 1.8 })
+        .and_then(|row| match_exposures(img, row))
+        .filter(|d| d.gain > if tagged { 1.2 } else { 1.8 });
+    let (stripes, stripes_needed) = if dual_iso.is_some() { ([1.0; 8], false) } else { stripes(img) };
+
+    let mut bad: Option<Vec<(u16, u16)>> = None;
+    for (f, img) in frames.iter().zip(&images) {
+        let skip = if f.pan == first.pan { Some(focus) } else { None };
+        let (cx, cy) = ((f.pan.0 + 7) & !7, f.pan.1 & !1);
+        let found: Vec<_> = find_bad_pixels(img, skip, dual_iso.is_some(), frames.len() >= 3)
+            .iter()
+            .map(|&i| ((i % img.w) as u16 + cx, (i / img.w) as u16 + cy))
+            .collect();
+        // Real defects stay put; sparks and stars don't.
+        bad = Some(match bad {
+            None => found,
+            Some(prev) => prev.into_iter().filter(|p| found.binary_search_by_key(&(p.1, p.0), |q| (q.1, q.0)).is_ok()).collect(),
+        });
+    }
+    Ok(Analysis {
+        stripes,
+        stripes_needed,
+        bad_pixels: bad.unwrap_or_default(),
+        dual_iso,
+        auto_wb: auto_wb(m, img, dual_iso),
+    })
+}
+
+/// Gain per column (period 8) relative to the first, from neighbouring greens.
+/// Port of the vertical stripe fix from raw2dng/MLVApp.
+fn stripes(img: &Image) -> ([f32; 8], bool) {
+    const BINS: usize = 2048;
+    let (w, mut hist, mut total) = (img.w, vec![[0u32; BINS]; 8], [0u64; 8]);
+    let mut seed = 1u32;
+    let mut dither = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 22) as f32 / 1024.0 - 0.5
+    };
+    let bright = (img.white as f32 / 1.1) as i32;
+    for y in (0..img.h.saturating_sub(1)).step_by(2) {
+        let (rg, gb) = (&img.px[y * w..(y + 1) * w], &img.px[(y + 1) * w..(y + 2) * w]);
+        for x in (0..w.saturating_sub(15)).step_by(8) {
+            let a = gb[x + 8];
+            if a < 32 || a > bright {
+                continue;
+            }
+            for c in 1..8 {
+                // Greens sit in odd columns of the first row, even ones of the second.
+                let r = if c % 2 == 1 { rg } else { gb };
+                let b = (r[x + c] * c as i32 + r[x + 8 + c] * (8 - c as i32)) / 8;
+                if b < 32 || b > bright {
+                    continue;
+                }
+                // Dithering keeps integer levels from biasing the median.
+                let ev = ((a as f32 + dither()) / (b as f32 + dither())).log2();
+                let bin = ((ev + 1.0) * (BINS / 2) as f32).clamp(0.0, BINS as f32 - 1.0) as usize;
+                let weight = a.ilog2();
+                hist[c][bin] += weight;
+                total[c] += weight as u64;
+            }
+        }
+    }
+    let mut k = [1.0; 8];
+    for c in 1..8 {
+        if total[c] < (img.px.len() / 64) as u64 {
+            continue;
+        }
+        let mut acc = 0;
+        for (i, &n) in hist[c].iter().enumerate() {
+            acc += n as u64;
+            if acc >= total[c] / 2 {
+                k[c] = ((i as f32 + 0.5) / (BINS / 2) as f32 - 1.0).exp2();
+                break;
+            }
+        }
+    }
+    (k, k.iter().any(|c| (c - 1.0).abs() > 0.002))
+}
+
+/// `confirmed` means other frames will be checked too, which allows a finer net:
+/// a single frame can't tell a mild defect from a small light.
+fn find_bad_pixels(img: &Image, skip: Option<&Mask>, dual_iso: bool, confirmed: bool) -> Vec<usize> {
+    // Fixed guess of 12 levels of dark noise, as in MLVApp.
+    const DARK: i32 = 12 * 8;
+    let (w, mut out) = (img.w as isize, vec![]);
+    // Rows two apart have different exposures in dual ISO, so stay in the row.
+    let near: &[isize] = if dual_iso {
+        &[-4, -2, 2, 4]
+    } else {
+        &[-2 * w - 2, -2 * w, -2 * w + 2, -2, 2, 2 * w - 2, 2 * w, 2 * w + 2]
+    };
+    for y in 6..img.h.saturating_sub(6) {
+        for x in 6..img.w.saturating_sub(6) {
+            let i = y * img.w + x;
+            let p = img.px[i];
+            if p < -DARK {
+                if !skip.is_some_and(|m| m.get(i)) {
+                    out.push(i);
+                }
+                continue;
+            }
+            let bad = {
+                let (mut m1, mut m2, mut least) = (0, 0, i32::MAX);
+                for d in near {
+                    let q = img.px[(i as isize + d) as usize];
+                    least = least.min(q);
+                    if q > m1 {
+                        (m1, m2) = (q, m1);
+                    } else if q > m2 {
+                        m2 = q;
+                    }
+                }
+                // More than two stops above the second brightest neighbour.
+                (p > DARK && p > 4 * m2.max(1))
+                    || confirmed && {
+                        // Fine detail shows in the other colours next to it, a defect doesn't.
+                        let (mut hi, mut lo) = (0, i32::MAX);
+                        for d in [-1, 1, -w, w] {
+                            let q = img.px[(i as isize + d) as usize];
+                            (hi, lo) = (hi.max(q), lo.min(q));
+                        }
+                        (p > 2 * DARK && p * 2 > m1 * 5 && p * 2 > hi * 3)
+                            || (least > 2 * DARK && p * 4 < least && p * 3 < lo)
+                    }
+            };
+            if bad && !skip.is_some_and(|m| m.get(i)) {
+                out.push(i);
+            }
+        }
+    }
+    // A flood of hits means a wrong black level or pure noise, not defects.
+    if out.len() > img.px.len() / 200 { vec![] } else { out }
+}
+
+/// Finds which rows (mod 4) of a dual ISO frame hold the low ISO exposure.
+/// Cheap enough to run on every frame.
+pub fn dark_row(m: &Mlv, f: &Frame, min_ratio: f32) -> Option<u32> {
+    let (w, h) = (m.width as usize, m.height as usize);
+    let groups = (h / 4).min(48);
+    let cols = (w / 2).min(64);
+    let mut level = [0f32; 4];
+    for (k, l) in level.iter_mut().enumerate() {
+        let mut v: Vec<u16> = Vec::with_capacity(groups * cols);
+        for g in 0..groups {
+            let y = g * (h / 4) / groups * 4 + k;
+            for c in 0..cols {
+                v.push(f.sample(y * w + c * (w / 2) / cols * 2 + (y + 1) % 2));
+            }
+        }
+        let mid = v.len() / 2;
+        *l = (*v.select_nth_unstable(mid).1 as f32 - m.black as f32).max(1.0);
+    }
+    let ratio = |d: usize| {
+        level[(d + 2) % 4].min(level[(d + 3) % 4]) / level[d].max(level[(d + 1) % 4])
+    };
+    let best = (0..4).max_by(|&a, &b| ratio(a).total_cmp(&ratio(b)))?;
+    (ratio(best) > min_ratio).then_some(best as u32)
+}
+
+fn match_exposures(img: &Image, dark_row: u32) -> Option<DualIso> {
+    let mut pairs: Vec<(f32, f32)> = vec![];
+    for y in 4..img.h.saturating_sub(4) {
+        if (y as u32 + 4 - dark_row) % 4 < 2 {
+            continue;
+        }
+        for x in (y % 7..img.w).step_by(7) {
+            let i = y * img.w + x;
+            let (up, dn, b) = (img.px[i - 2 * img.w], img.px[i + 2 * img.w], img.px[i]);
+            let d = (up + dn) as f32 / 2.0;
+            if d > 32.0 && b > 0 && (b as f32) < img.white as f32 * 0.8 && ((up - dn).abs() as f32) < d * 0.15 {
+                pairs.push((d, b as f32));
+            }
+        }
+    }
+    if pairs.len() < 200 {
+        return None;
+    }
+    let mut r: Vec<f32> = pairs.iter().map(|p| p.1 / p.0).collect();
+    let mid = r.len() / 2;
+    let median = *r.select_nth_unstable_by(mid, f32::total_cmp).1;
+    // Refine with a straight line through the well-behaved pairs.
+    let (mut n, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for &(d, b) in pairs.iter().filter(|p| (p.1 / p.0 / median - 1.0).abs() < 0.2) {
+        let (d, b) = (d as f64, b as f64);
+        n += 1.0;
+        sx += d;
+        sy += b;
+        sxx += d * d;
+        sxy += d * b;
+    }
+    let det = n * sxx - sx * sx;
+    let gain = (n * sxy - sx * sy) / det;
+    let offset = (sy - gain * sx) / n;
+    let fits = det > 0.0 && (gain as f32 / median - 1.0).abs() < 0.15 && offset.abs() < 300.0;
+    let (gain, offset) = if fits { (gain as f32, offset as f32) } else { (median, 0.0) };
+    Some(DualIso { gain, offset, dark_row })
+}
+
+/// Grey-world estimate, limited to plausible light sources.
+fn auto_wb(m: &Mlv, img: &Image, dual: Option<DualIso>) -> (f32, f32) {
+    let cam = crate::camera::Camera::find(m.meta.camera_model);
+    let (mut rg, mut bg) = (vec![], vec![]);
+    for by in (0..img.h.saturating_sub(16)).step_by(16) {
+        for bx in (0..img.w.saturating_sub(16)).step_by(16) {
+            let (mut s, mut clipped) = ([0i64; 3], false);
+            for y in by..by + 16 {
+                if dual.is_some_and(|d| (y as u32 + 4 - d.dark_row) % 4 >= 2) {
+                    continue;
+                }
+                for x in bx..bx + 16 {
+                    let v = img.px[y * img.w + x];
+                    clipped |= v > img.white * 9 / 10;
+                    s[(x & 1) + (y & 1)] += v as i64;
+                }
+            }
+            // There are twice as many greens.
+            let (r, g, b) = (s[0] as f32 * 2.0, s[1] as f32, s[2] as f32 * 2.0);
+            if !clipped && g > 128.0 * 40.0 && r > 0.0 && b > 0.0 {
+                rg.push((r / g).ln());
+                bg.push((b / g).ln());
+            }
+        }
+    }
+    if rg.len() < 16 {
+        return (5500.0, 0.0);
+    }
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let neutral = [mean(&rg).exp() as f64, 1.0, mean(&bg).exp() as f64];
+    let (k, t) = color::kelvin_from_neutral(cam, neutral);
+    (k.clamp(2500.0, 9000.0) as f32, t.clamp(-20.0, 20.0) as f32)
+}

@@ -1,0 +1,446 @@
+// Raw development: from recorded bits to linear camera RGB.
+//
+// Intermediate raw images are r32float, 14-bit scale, relative to black.
+// The Bayer order is always RGGB, as on every Canon sensor Magic Lantern runs on.
+
+struct Params {
+    size: vec2i,
+    bits: u32,
+    flags: u32,
+    scale: f32,       // recorded units to 14-bit scale
+    black: f32,       // in recorded units
+    white: f32,       // 14-bit scale, relative to black
+    demosaic: u32,    // 0 bilinear, 1 Malvar
+    dark_row: i32,
+    diso_gain: f32,
+    diso_offset: f32,
+    chroma: i32,      // 2, 3 or 5
+    stripes: array<vec4f, 2>,
+    gains: vec4f,     // rough white balance, only for demosaicing
+}
+
+const DARK_FRAME = 1u;
+const STRIPES = 2u;
+const DUAL_ISO = 4u;
+
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> bits_in: array<u32>;
+@group(0) @binding(2) var<storage, read> dark: array<f32>;
+@group(0) @binding(3) var<storage, read> mask: array<u32>;
+@group(0) @binding(4) var<storage, read_write> offsets: array<f32>;
+@group(0) @binding(5) var<storage, read> offsets_in: array<f32>;
+@group(0) @binding(6) var src: texture_2d<f32>;
+@group(0) @binding(7) var dst: texture_storage_2d<r32float, write>;
+@group(0) @binding(8) var aux: texture_2d<f32>;
+@group(0) @binding(9) var green: texture_2d<f32>;
+@group(0) @binding(10) var half_rgb: texture_2d<f32>;
+@group(0) @binding(11) var rgb_out: texture_storage_2d<rgba16float, write>;
+
+fn inside(q: vec2i) -> bool { return all(q < p.size); }
+
+// Mirrors at the borders, which keeps the Bayer phase.
+fn mirror(q: vec2i) -> vec2i {
+    let a = abs(q);
+    let m = p.size - 1;
+    return m - abs(m - a);
+}
+
+fn at(q: vec2i) -> f32 { return textureLoad(src, mirror(q), 0).r; }
+fn put(q: vec2i, v: f32) { textureStore(dst, q, vec4f(v, 0.0, 0.0, 0.0)); }
+
+// ---------------------------------------------------------------- unpacking
+
+fn word16(i: u32) -> u32 { return (bits_in[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu; }
+
+fn recorded(x: i32, y: i32) -> f32 {
+    let i = u32(y * p.size.x + x);
+    if p.bits == 16u { return f32(word16(i)); }
+    let bit = i * p.bits;
+    let w = bit >> 4u;
+    let pair = (word16(w) << 16u) | word16(w + 1u);
+    return f32((pair >> (32u - (bit & 15u) - p.bits)) & ((1u << p.bits) - 1u));
+}
+
+fn level(x: i32, y: i32) -> f32 {
+    var v = (recorded(x, y) - p.black) * p.scale;
+    if (p.flags & DARK_FRAME) != 0u { v -= dark[y * p.size.x + x]; }
+    return v;
+}
+
+@compute @workgroup_size(8, 8)
+fn unpack(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    var v = level(q.x, q.y);
+    // Column gain. Skipped near black, where it would only add rounding noise.
+    if (p.flags & STRIPES) != 0u && v < p.white && level(q.x & ~7, q.y) > 64.0 {
+        let c = q.x & 7;
+        v = min(v * p.stripes[c >> 2u][c & 3], p.white);
+    }
+    put(q, v);
+}
+
+// ------------------------------------------------- focus and defective pixels
+
+fn masked(q0: vec2i) -> bool {
+    let q = mirror(q0);
+    let i = u32(q.y * p.size.x + q.x);
+    return ((mask[i >> 5u] >> (i & 31u)) & 1u) != 0u;
+}
+
+fn ev(v: f32) -> f32 { return log2(max(v, 1.0)); }
+
+// Weighted mean of the nearest pixels of the same colour. A direction counts
+// more when the other colours change little along it (MLVApp's default method).
+@compute @workgroup_size(8, 8)
+fn fix_pixels(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    if !masked(q) { put(q, textureLoad(src, q, 0).r); return; }
+
+    // Rows two apart have different exposures in dual ISO: stay in the row.
+    let dirs = select(4, 2, (p.flags & DUAL_ISO) != 0u);
+    var step = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
+    var v: array<f32, 4>;
+    var d: array<f32, 4>;
+    var ok: array<bool, 4>;
+    var total = 0.0;
+    var low = 1e9;
+    for (var i = 0; i < dirs; i++) {
+        v[i] = at(q + 2 * step[i]);
+        ok[i] = !masked(q + 2 * step[i]);
+        d[i] = abs(ev(at(q + 3 * step[i])) - ev(at(q + step[i])));
+        if ok[i] { total += d[i]; low = min(low, v[i]); }
+    }
+    // Averaging logarithms is right for edges but biased in the noise floor.
+    let use_ev = low > 64.0;
+    var sum = 0.0;
+    var weight = 0.0;
+    for (var i = 0; i < dirs; i++) {
+        if !ok[i] { continue; }
+        let w = total - d[i] + 0.001;
+        sum += w * select(v[i], ev(v[i]), use_ev);
+        weight += w;
+    }
+    if weight == 0.0 {
+        let far = select(vec2i(2, 2), vec2i(4, 0), dirs == 2);
+        put(q, (at(q + far) + at(q - far)) * 0.5);
+        return;
+    }
+    let r = sum / weight;
+    put(q, select(r, exp2(r), use_ev));
+}
+
+// ------------------------------------------------------------- pattern noise
+
+// Mean difference between each row or column and its smooth surroundings,
+// ignoring detail. Columns use two entries (one per Bayer row), rows as well.
+fn residual(q: vec2i, across: vec2i, sum: ptr<function, vec2f>) {
+    let v = textureLoad(src, q, 0).r;
+    let a = at(q - 2 * across);
+    let b = at(q + 2 * across);
+    let smooth_v = (a + b + at(q - 4 * across) + at(q + 4 * across) + at(q - 6 * across) + at(q + 6 * across)) / 6.0;
+    let d = v - smooth_v;
+    let limit = 24.0 + 0.04 * max(smooth_v, 0.0);
+    if abs(a - b) < 3.0 * limit && abs(d) < 3.0 * limit && v < p.white * 0.9 {
+        *sum += vec2f(clamp(d, -limit, limit), 1.0);
+    }
+}
+
+@compute @workgroup_size(64)
+fn noise_columns(@builtin(global_invocation_id) id: vec3u) {
+    let x = i32(id.x);
+    if x >= p.size.x { return; }
+    for (var phase = 0; phase < 2; phase++) {
+        var s = vec2f(0.0);
+        for (var y = phase; y < p.size.y; y += 2) { residual(vec2i(x, y), vec2i(1, 0), &s); }
+        offsets[2 * x + phase] = select(0.0, s.x / s.y, s.y > 32.0);
+    }
+}
+
+@compute @workgroup_size(64)
+fn noise_rows(@builtin(global_invocation_id) id: vec3u) {
+    let y = i32(id.x);
+    if y >= p.size.y { return; }
+    for (var phase = 0; phase < 2; phase++) {
+        var s = vec2f(0.0);
+        for (var x = phase; x < p.size.x; x += 2) { residual(vec2i(x, y), vec2i(0, 1), &s); }
+        offsets[2 * (p.size.x + y) + phase] = select(0.0, s.x / s.y, s.y > 32.0);
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn noise_apply(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let o = offsets_in[2 * q.x + (q.y & 1)] + offsets_in[2 * (p.size.x + q.y) + (q.x & 1)];
+    put(q, textureLoad(src, q, 0).r - o);
+}
+
+// ------------------------------------------------------------------ dual ISO
+
+// Rows alternate in pairs between a low and a high ISO. Everything is brought
+// to the low ISO's scale. Shadows come from the clean high ISO rows, highlights
+// from the low ISO rows, and midtones keep every row for full resolution.
+@compute @workgroup_size(8, 8)
+fn dual_iso(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let v = textureLoad(src, q, 0).r;
+    // Mirroring at the border would land on a row of the same exposure.
+    let first = q.y < 2;
+    let last = q.y + 2 >= p.size.y;
+    let up = at(q + vec2i(0, select(-2, 2, first)));
+    let down = at(q + vec2i(0, select(2, -2, last)));
+    let other = 0.5 * (up + down);
+    if ((q.y - p.dark_row + 4) & 3) >= 2 {
+        let clipped = smoothstep(0.80, 0.95, v / p.white);
+        put(q, mix((v - p.diso_offset) / p.diso_gain, other, clipped));
+    } else {
+        let clean = 1.0 - smoothstep(0.1, 0.5, v * p.diso_gain / p.white);
+        let usable = 1.0 - smoothstep(0.80, 0.95, max(up, down) / p.white);
+        put(q, mix(v, (other - p.diso_offset) / p.diso_gain, clean * usable));
+    }
+}
+
+// ------------------------------------------------------------- chroma smooth
+
+fn median(v: ptr<function, array<f32, 25>>, n: i32) -> f32 {
+    // Selection sort up to the middle.
+    for (var i = 0; i <= n / 2; i++) {
+        var m = i;
+        for (var j = i + 1; j < n; j++) { if (*v)[j] < (*v)[m] { m = j; } }
+        let t = (*v)[i];
+        (*v)[i] = (*v)[m];
+        (*v)[m] = t;
+    }
+    return (*v)[n / 2];
+}
+
+fn lev(q: vec2i) -> f32 { return ev(at(q)); }
+
+struct Chroma { dr: f32, db: f32, err: f32 }
+
+// Median difference of red and blue from green, interpolated along one axis.
+fn chroma_along(q: vec2i, vertical: bool) -> Chroma {
+    var r: array<f32, 25>;
+    var b: array<f32, 25>;
+    var n = 0;
+    var err = 0.0;
+    let reach = select(1, 2, p.chroma == 5);
+    for (var i = -reach; i <= reach; i++) {
+        for (var j = -reach; j <= reach; j++) {
+            if p.chroma == 2 && abs(i) + abs(j) == 2 { continue; }
+            let c = q + 2 * vec2i(i, j);
+            let g1 = lev(c + vec2i(1, 0));
+            let g2 = lev(c + vec2i(0, 1));
+            var g_r: vec2f;
+            var g_b: vec2f;
+            if vertical {
+                g_r = vec2f(g2, lev(c + vec2i(0, -1)));
+                g_b = vec2f(g1, lev(c + vec2i(1, 2)));
+            } else {
+                g_r = vec2f(g1, lev(c + vec2i(-1, 0)));
+                g_b = vec2f(g2, lev(c + vec2i(2, 1)));
+            }
+            err += abs(g_r.x - g_r.y) + abs(g_b.x - g_b.y);
+            r[n] = lev(c) - 0.5 * (g_r.x + g_r.y);
+            b[n] = lev(c + 1) - 0.5 * (g_b.x + g_b.y);
+            n++;
+        }
+    }
+    return Chroma(median(&r, n), median(&b, n), err);
+}
+
+@compute @workgroup_size(8, 8)
+fn chroma_smooth(@builtin(global_invocation_id) id: vec3u) {
+    let q = 2 * vec2i(id.xy);
+    if !inside(q + 1) { return; }
+    let r0 = at(q);
+    let b0 = at(q + 1);
+    put(q + vec2i(1, 0), at(q + vec2i(1, 0)));
+    put(q + vec2i(0, 1), at(q + vec2i(0, 1)));
+
+    let h = chroma_along(q, false);
+    let v = chroma_along(q, true);
+    let g1 = lev(q + vec2i(1, 0));
+    let g2 = lev(q + vec2i(0, 1));
+    let g3 = lev(q + vec2i(-1, 0));
+    let g4 = lev(q + vec2i(0, -1));
+    let g5 = lev(q + vec2i(2, 1));
+    let g6 = lev(q + vec2i(1, 2));
+    var r = select(0.5 * (g1 + g3) + h.dr, 0.5 * (g2 + g4) + v.dr, v.err < h.err);
+    var b = select(0.5 * (g2 + g5) + h.db, 0.5 * (g1 + g6) + v.db, v.err < h.err);
+    // Near the noise floor picking a direction would draw false detail.
+    if min(r0, b0) < 64.0 {
+        r = 0.5 * (v.dr + h.dr) + 0.25 * (g1 + g2 + g3 + g4);
+        b = 0.5 * (v.db + h.db) + 0.25 * (g1 + g2 + g5 + g6);
+    }
+    // Leave clipped pixels alone, and those too dark for logarithms.
+    put(q, select(exp2(r), r0, r0 >= p.white || r0 < 4.0));
+    put(q + 1, select(exp2(b), b0, b0 >= p.white || b0 < 4.0));
+}
+
+// ---------------------------------------------------------------- demosaicing
+
+// Normalised so that clipping is 1. The small lift keeps noise below black
+// positive, which the ratios in RCD need; it is taken off at the end.
+//
+// Interpolation assumes that the channels rise and fall together, so they are
+// balanced first and set back afterwards.
+const LIFT = 0.02;
+const TOP = 16.0;
+fn cfa(q: vec2i) -> f32 {
+    return max(at(q) / p.white * p.gains[(q.x & 1) + (q.y & 1)] + LIFT, 0.0);
+}
+
+fn finish(q: vec2i, c: vec3f) {
+    textureStore(rgb_out, q, vec4f((clamp(c, vec3f(0.0), vec3f(TOP)) - LIFT) / p.gains.rgb, 1.0));
+}
+
+// 0 red, 1 green on a red row, 2 green on a blue row, 3 blue
+fn site(q: vec2i) -> i32 { return (q.x & 1) + 2 * (q.y & 1); }
+
+@compute @workgroup_size(8, 8)
+fn demosaic_simple(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let c = cfa(q);
+    let n = cfa(q + vec2i(0, -1)); let s = cfa(q + vec2i(0, 1));
+    let w = cfa(q + vec2i(-1, 0)); let e = cfa(q + vec2i(1, 0));
+    let diag = cfa(q + vec2i(-1, -1)) + cfa(q + vec2i(1, -1)) + cfa(q + vec2i(-1, 1)) + cfa(q + vec2i(1, 1));
+    var cross = 0.25 * (n + s + w + e);
+    var corner = 0.25 * diag;
+    var hor = 0.5 * (w + e);
+    var ver = 0.5 * (n + s);
+    if p.demosaic == 1u {
+        let v2 = cfa(q + vec2i(0, -2)) + cfa(q + vec2i(0, 2));
+        let h2 = cfa(q + vec2i(-2, 0)) + cfa(q + vec2i(2, 0));
+        cross += (4.0 * c - v2 - h2) / 8.0;
+        corner += (6.0 * c - 1.5 * (v2 + h2)) / 8.0;
+        hor += (5.0 * c - h2 - diag + 0.5 * v2) / 8.0;
+        ver += (5.0 * c - v2 - diag + 0.5 * h2) / 8.0;
+    }
+    var o: vec3f;
+    switch site(q) {
+        case 0: { o = vec3f(c, cross, corner); }
+        case 1: { o = vec3f(hor, c, ver); }
+        case 2: { o = vec3f(ver, c, hor); }
+        default: { o = vec3f(corner, cross, c); }
+    }
+    finish(q, o);
+}
+
+// Ratio Corrected Demosaicing 2.3 by Luis Sanz Rodriguez, in four passes.
+const EPS = 1e-5;
+fn sq(x: f32) -> f32 { return x * x; }
+
+fn high_pass(q: vec2i, d: vec2i) -> f32 {
+    return sq((cfa(q - 3 * d) - cfa(q - d) - cfa(q + d) + cfa(q + 3 * d))
+        - 3.0 * (cfa(q - 2 * d) + cfa(q + 2 * d)) + 6.0 * cfa(q));
+}
+
+// x: vertical/horizontal, y: diagonal direction, z: low-pass
+@compute @workgroup_size(8, 8)
+fn rcd_directions(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let dv = vec2i(0, 1); let dh = vec2i(1, 0);
+    let v = max(1e-10, high_pass(q - dv, dv) + high_pass(q, dv) + high_pass(q + dv, dv));
+    let h = max(1e-10, high_pass(q - dh, dh) + high_pass(q, dh) + high_pass(q + dh, dh));
+    let dp = vec2i(1, 1); let dq = vec2i(1, -1);
+    let s = max(1e-10, high_pass(q - dp, dp) + high_pass(q, dp) + high_pass(q + dp, dp));
+    let t = max(1e-10, high_pass(q - dq, dq) + high_pass(q, dq) + high_pass(q + dq, dq));
+    let low = 0.25 * cfa(q)
+        + 0.125 * (cfa(q - dv) + cfa(q + dv) + cfa(q - dh) + cfa(q + dh))
+        + 0.0625 * (cfa(q - dp) + cfa(q + dp) + cfa(q - dq) + cfa(q + dq));
+    textureStore(rgb_out, q, vec4f(v / (v + h), s / (s + t), low, 0.0));
+}
+
+fn info(q: vec2i) -> vec4f { return textureLoad(aux, mirror(q), 0); }
+
+// Picks whichever of the pixel and its neighbourhood is more decided.
+fn decide(centre: f32, around: f32) -> f32 {
+    return select(centre, around, abs(0.5 - centre) < abs(0.5 - around));
+}
+fn dir_vh(q: vec2i) -> f32 {
+    return decide(info(q).x, 0.25 * (info(q + vec2i(-1, -1)).x + info(q + vec2i(1, -1)).x
+        + info(q + vec2i(-1, 1)).x + info(q + vec2i(1, 1)).x));
+}
+fn dir_pq(q: vec2i) -> f32 {
+    return decide(info(q).y, 0.25 * (info(q + vec2i(-1, -1)).y + info(q + vec2i(1, -1)).y
+        + info(q + vec2i(-1, 1)).y + info(q + vec2i(1, 1)).y));
+}
+
+// x: gradient, y: estimate
+fn green_from(q: vec2i, d: vec2i) -> vec2f {
+    let c1 = cfa(q + d);
+    let c2 = cfa(q + 2 * d);
+    let grad = EPS + abs(c1 - cfa(q - d)) + abs(cfa(q) - c2) + abs(c1 - cfa(q + 3 * d)) + abs(c2 - cfa(q + 4 * d));
+    let l0 = info(q).z;
+    let l2 = info(q + 2 * d).z;
+    return vec2f(grad, c1 * (1.0 + (l0 - l2) / (EPS + l0 + l2)));
+}
+
+fn balance(a: vec2f, b: vec2f) -> f32 { return (b.x * a.y + a.x * b.y) / (a.x + b.x); }
+
+@compute @workgroup_size(8, 8)
+fn rcd_green(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let s = site(q);
+    if s == 1 || s == 2 { put(q, cfa(q)); return; }
+    let v = balance(green_from(q, vec2i(0, -1)), green_from(q, vec2i(0, 1)));
+    let h = balance(green_from(q, vec2i(-1, 0)), green_from(q, vec2i(1, 0)));
+    put(q, clamp(mix(v, h, dir_vh(q)), 0.0, TOP));
+}
+
+fn g_at(q: vec2i) -> f32 { return textureLoad(green, mirror(q), 0).r; }
+
+fn diagonal(q: vec2i, d: vec2i) -> vec2f {
+    let c = cfa(q + d);
+    let grad = EPS + abs(c - cfa(q - d)) + abs(c - cfa(q + 3 * d)) + abs(g_at(q) - g_at(q + 2 * d));
+    return vec2f(grad, c - g_at(q + d));
+}
+
+// Completes red and blue pixels; green pixels only pass their value on.
+@compute @workgroup_size(8, 8)
+fn rcd_diagonal(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let s = site(q);
+    let g = g_at(q);
+    if s == 1 || s == 2 { textureStore(rgb_out, q, vec4f(0.0, g, 0.0, 1.0)); return; }
+    let a = balance(diagonal(q, vec2i(-1, -1)), diagonal(q, vec2i(1, 1)));
+    let b = balance(diagonal(q, vec2i(1, -1)), diagonal(q, vec2i(-1, 1)));
+    let other = clamp(g + mix(a, b, dir_pq(q)), 0.0, TOP);
+    let own = cfa(q);
+    textureStore(rgb_out, q, vec4f(select(other, own, s == 0), g, select(own, other, s == 0), 1.0));
+}
+
+fn part(q: vec2i) -> vec3f { return textureLoad(half_rgb, mirror(q), 0).rgb; }
+
+struct Pair { grad: vec2f, est: vec2f }
+
+fn straight(q: vec2i, d: vec2i) -> Pair {
+    let c1 = part(q + d);
+    let back = part(q - d);
+    let c3 = part(q + 3 * d);
+    let grad = EPS + abs(g_at(q) - g_at(q + 2 * d)) + abs(c1.rb - back.rb) + abs(c1.rb - c3.rb);
+    return Pair(grad, c1.rb - c1.g);
+}
+
+fn balance2(a: Pair, b: Pair) -> vec2f { return (b.grad * a.est + a.grad * b.est) / (a.grad + b.grad); }
+
+@compute @workgroup_size(8, 8)
+fn rcd_finish(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    let s = site(q);
+    if s == 0 || s == 3 { finish(q, part(q)); return; }
+    let v = balance2(straight(q, vec2i(0, -1)), straight(q, vec2i(0, 1)));
+    let h = balance2(straight(q, vec2i(-1, 0)), straight(q, vec2i(1, 0)));
+    let g = g_at(q);
+    let rb = max(g + mix(v, h, dir_vh(q)), vec2f(0.0));
+    finish(q, vec3f(rb.x, g, rb.y));
+}

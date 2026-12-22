@@ -1,0 +1,267 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use mlvplay::gpu::{self, Gpu};
+use mlvplay::player::Clip;
+use mlvplay::settings::{Demosaic, Fixes, Look};
+use mlvplay::{app, lut};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const HELP: &str = "MLV Player: plays Magic Lantern raw video
+
+usage: mlv-player [FILE.MLV]            open the player
+       mlv-player --info FILE           describe a clip
+       mlv-player --snapshot OUT.png FILE [--frame N]
+       mlv-player --y4m FILE [> out]    decode to a YUV4MPEG2 stream, for
+                                        'mlv-player --y4m a.MLV | vlc -'
+       mlv-player --bench FILE          measure decoding and GPU speed
+
+options for the commands above:
+  --no-fixes            leave sensor defects in
+  --demosaic NAME       bilinear, malvar or rcd (default)
+  --chroma-smooth N     2, 3 or 5
+  --pattern-noise       remove row and column noise
+  --dark FILE.MLV       subtract a dark frame
+  --lut FILE.cube       apply a 3D LUT
+  --exposure STOPS
+  --width N             scale the output
+
+The WGPU_BACKEND variable picks the graphics API: vulkan, dx12 or metal.";
+
+#[derive(Default)]
+struct Args {
+    command: Option<String>,
+    out: Option<PathBuf>,
+    file: Option<PathBuf>,
+    frame: usize,
+    dark: Option<PathBuf>,
+    lut: Option<PathBuf>,
+    width: Option<u32>,
+    fixes: Fixes,
+    look: Look,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut it = std::env::args_os().skip(1);
+    while let Some(arg) = it.next() {
+        let name = arg.to_string_lossy().into_owned();
+        let mut value = || it.next().ok_or(format!("{name} needs a value"));
+        fn num<T: std::str::FromStr>(v: std::ffi::OsString) -> Result<T, String> {
+            v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
+        }
+        match name.as_str() {
+            "--info" | "--y4m" | "--bench" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--snapshot" => {
+                a.out = Some(value()?.into());
+                a.command = Some(name);
+            }
+            "--frame" => a.frame = num(value()?)?,
+            "--no-fixes" => a.fixes.enabled = false,
+            "--pattern-noise" => a.fixes.pattern_noise = true,
+            "--chroma-smooth" => {
+                a.fixes.chroma_smooth = num(value()?)?;
+                if !matches!(a.fixes.chroma_smooth, 2 | 3 | 5) {
+                    return Err("--chroma-smooth takes 2, 3 or 5".into());
+                }
+            }
+            "--demosaic" => {
+                a.fixes.demosaic = match value()?.to_str() {
+                    Some("bilinear") => Demosaic::Bilinear,
+                    Some("malvar") => Demosaic::Malvar,
+                    Some("rcd") => Demosaic::Rcd,
+                    _ => return Err("--demosaic takes bilinear, malvar or rcd".into()),
+                }
+            }
+            "--dark" => a.dark = Some(value()?.into()),
+            "--lut" => a.lut = Some(value()?.into()),
+            "--exposure" => a.look.exposure = num(value()?)?,
+            "--width" => a.width = Some(num::<u32>(value()?)?.clamp(16, 8192)),
+            _ if name.starts_with("--") => return Err(format!("unknown option {name}")),
+            _ => a.file = Some(arg.into()),
+        }
+    }
+    Ok(a)
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,wgpu_hal=error")).init();
+    #[cfg(windows)]
+    attach_console();
+    let r = parse().and_then(|a| match a.command.as_deref() {
+        None => app::run(a.file),
+        Some("--help" | "-h") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        Some("--version") => {
+            println!("mlv-player {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(c) => {
+            let file = a.file.as_deref().ok_or("no clip given")?;
+            match c {
+                "--info" => info(file),
+                "--snapshot" => snapshot(&a, file),
+                "--y4m" => y4m(&a, file),
+                _ => bench(&a, file),
+            }
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+/// A windowed program has no console of its own; borrow the caller's so that
+/// the command line options can print. Redirected output is left alone.
+#[cfg(windows)]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    const PARENT: u32 = u32::MAX;
+    // SAFETY: plain Win32 call without pointers; failure just means no console.
+    unsafe { AttachConsole(PARENT) };
+}
+
+fn info(file: &Path) -> Result<(), String> {
+    println!("{}", app::describe(&Clip::open(file)?));
+    Ok(())
+}
+
+struct Offline {
+    clip: Clip,
+    gpu: Gpu,
+    look: Look,
+    fixes: Fixes,
+    size: (u32, u32),
+}
+
+impl Offline {
+    fn new(a: &Args, file: &Path) -> Result<Offline, String> {
+        let mut clip = Clip::open(file)?;
+        if let Some(d) = &a.dark {
+            clip.load_dark(d)?;
+        }
+        let (info, device, queue) = gpu::headless()?;
+        eprintln!("{} ({:?})", info.name, info.backend);
+        let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_clip(&clip)?;
+        if let Some(l) = &a.lut {
+            let text = std::fs::read_to_string(l).map_err(|e| format!("{}: {e}", l.display()))?;
+            gpu.set_lut(Some(&lut::parse_cube("lut", &text)?));
+        }
+        let mut look = clip.default_look();
+        look.exposure += a.look.exposure;
+        let (w, h) = clip.display_size();
+        let k = a.width.map_or(1.0, |v| v as f32 / w);
+        // Even sizes, as video formats want.
+        let size = ((w * k / 2.0).round() as u32 * 2, (h * k / 2.0).round() as u32 * 2);
+        if size.0.max(size.1) > 8192 {
+            return Err(format!("{}x{} is too large, use --width", size.0, size.1));
+        }
+        Ok(Offline { clip, gpu, look, fixes: a.fixes, size })
+    }
+
+    fn render(&mut self, index: usize) -> Result<Vec<u8>, String> {
+        let f = self.clip.decode(index)?;
+        self.gpu.upload(&f);
+        self.gpu.develop(&self.clip, &f, &self.fixes);
+        self.gpu.render_image(&self.clip, &self.look, self.size.0, self.size.1)
+    }
+}
+
+fn snapshot(a: &Args, file: &Path) -> Result<(), String> {
+    let mut o = Offline::new(a, file)?;
+    let last = o.clip.mlv.frames.len() - 1;
+    let img = o.render(a.frame.min(last))?;
+    app::save_png(a.out.as_deref().unwrap(), &img, o.size.0, o.size.1)
+}
+
+fn y4m(a: &Args, file: &Path) -> Result<(), String> {
+    let mut o = Offline::new(a, file)?;
+    let (w, h) = (o.size.0 as usize, o.size.1 as usize);
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let fps = (o.clip.mlv.fps * 1000.0).round() as u32;
+    let io = |e: std::io::Error| e.to_string();
+    writeln!(out, "YUV4MPEG2 W{w} H{h} F{fps}:1000 Ip A1:1 C420mpeg2").map_err(io)?;
+    let mut last = None;
+    for slot in 0..o.clip.mlv.duration_slots() {
+        let i = o.clip.mlv.frame_at_slot(slot);
+        if last.as_ref().is_none_or(|(n, _)| *n != i) {
+            match o.render(i) {
+                Ok(img) => last = Some((i, yuv420(&img, w, h))),
+                Err(e) => eprintln!("{e}"), // repeat the previous picture
+            }
+        }
+        if let Some((_, yuv)) = &last {
+            let r = out.write_all(b"FRAME\n").and_then(|_| out.write_all(yuv));
+            match r {
+                // The player on the other end was closed.
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                r => r.map_err(io)?,
+            }
+        }
+    }
+    out.flush().map_err(io)
+}
+
+/// Limited range. The stream can't name its matrix, so use the one players
+/// assume for the size: BT.709 for HD and BT.601 for anything smaller.
+fn yuv420(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut o = Vec::with_capacity(w * h * 3 / 2);
+    let [ky, kb, kr] = if h > 576 {
+        [[0.18259, 0.61423, 0.06201], [-0.10064, -0.33857, 0.43922], [0.43922, -0.39894, -0.04027]]
+    } else {
+        [[0.25679, 0.50413, 0.09791], [-0.14822, -0.29099, 0.43922], [0.43922, -0.36779, -0.07143]]
+    };
+    let px = |x: usize, y: usize| {
+        let p = &rgba[(y * w + x) * 4..];
+        [p[0] as f32, p[1] as f32, p[2] as f32]
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b] = px(x, y);
+            o.push((16.5 + ky[0] * r + ky[1] * g + ky[2] * b) as u8);
+        }
+    }
+    for k in [kb, kr] {
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                // Sited between the rows, on the left column.
+                let (a, b) = (px(x, y), px(x, y + 1));
+                let v: f32 = (0..3).map(|c| k[c] * (a[c] + b[c]) * 0.5).sum();
+                o.push((128.5 + v) as u8);
+            }
+        }
+    }
+    o
+}
+
+fn bench(a: &Args, file: &Path) -> Result<(), String> {
+    let t = Instant::now();
+    let mut o = Offline::new(a, file)?;
+    println!("open: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    let n = o.clip.mlv.frames.len();
+    let count = n.min(48);
+    let t = Instant::now();
+    let frames: Vec<_> = (0..count).map(|i| o.clip.decode(i)).collect::<Result<_, _>>()?;
+    let one = t.elapsed().as_secs_f64() / count as f64;
+    println!("decode: {:.1} ms per frame on one core", one * 1e3);
+    // Warm up, then time complete frames.
+    let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
+        o.gpu.upload(f);
+        o.gpu.develop(&o.clip, f, &o.fixes);
+        o.gpu.wait()
+    };
+    run(&frames[0])?;
+    let t = Instant::now();
+    frames.iter().try_for_each(&mut run)?;
+    let gpu = t.elapsed().as_secs_f64() / count as f64;
+    println!("upload and develop: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
+    Ok(())
+}
