@@ -26,12 +26,13 @@ jobs:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev mesa-vulkan-drivers
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} ${{ matrix.second }} && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: cargo test --release --locked --target ${{ matrix.target }} -- ${{ matrix.test_args }}
       # One Mac program for both Apple and Intel processors.
       - if: matrix.second
         run: |
+          rustup target add ${{ matrix.second }}
           cargo build --release --locked --target ${{ matrix.second }}
           lipo -create -output both target/{${{ matrix.target }},${{ matrix.second }}}/release/mlv-player
           mv both target/${{ matrix.target }}/release/mlv-player
