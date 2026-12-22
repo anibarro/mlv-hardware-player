@@ -1,9 +1,9 @@
-//! Makes Windows, mpv and VLC open MLV clips. Everything goes into the user's
-//! own folders and registry, so no administrator is needed.
+//! Puts the player into the user's own programs folder and tells Windows about
+//! it. Everything stays with the user, so no administrator is needed. The setup
+//! program installs, the player itself uninstalls.
 
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
 };
@@ -12,7 +12,7 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellLink};
-use windows::core::{HSTRING, Interface, PCWSTR};
+use windows::core::{HSTRING, Interface};
 
 const EXE: &str = "mlv-player.exe";
 const DLL: &str = "mlv_explorer.dll";
@@ -20,6 +20,8 @@ const TYPE: &str = "MLVPlayer.mlv";
 const CLASSES: &str = r"Software\Classes";
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MLVPlayer";
 const APP: &str = r"Software\MLVPlayer";
+/// Who opened clips before.
+const PREVIOUS: &str = "PreviousType";
 /// What Windows calls "makes thumbnails".
 const THUMBNAILS: &str = r"ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}";
 
@@ -64,7 +66,7 @@ fn class_id() -> String {
     format!("{{{:?}}}", windows::core::GUID::from_u128(crate::EXPLORER_CLASS))
 }
 
-fn register(dir: &Path) -> Result<()> {
+fn register(dir: &Path, open_clips: bool) -> Result<()> {
     let exe = dir.join(EXE).display().to_string();
     let open = format!("\"{exe}\" \"%1\"");
     let class = class_id();
@@ -72,24 +74,28 @@ fn register(dir: &Path) -> Result<()> {
 
     set(&c(TYPE), "", "Magic Lantern raw video")?;
     set(&c(&format!(r"{TYPE}\shell\open\command")), "", &open)?;
+    set(&c(&format!(r"{TYPE}\DefaultIcon")), "", &format!("\"{exe}\",0"))?;
     set(&c(&format!(r"Applications\{EXE}")), "FriendlyAppName", "MLV Player")?;
     set(&c(&format!(r"Applications\{EXE}\shell\open\command")), "", &open)?;
     set(&c(&format!(r"Applications\{EXE}\SupportedTypes")), ".mlv", "")?;
-    // An existing choice of program is left alone.
-    if get(HKEY_CLASSES_ROOT, ".mlv", "").is_none() {
+    let current = get(HKEY_CURRENT_USER, &c(".mlv"), "");
+    if open_clips {
+        if let Some(p) = current.filter(|p| p != TYPE) {
+            set(APP, PREVIOUS, &p)?;
+        }
         set(&c(".mlv"), "", TYPE)?;
+    } else {
+        give_back_clips();
     }
     set_raw(&c(r".mlv\OpenWithProgids"), TYPE, REG_NONE.0, &[])?;
     set(&c(".mlv"), "PerceivedType", "video")?;
 
-    if dir.join(DLL).is_file() {
-        set(&c(&format!(r"CLSID\{class}")), "", "MLV thumbnails")?;
-        let server = c(&format!(r"CLSID\{class}\InprocServer32"));
-        set(&server, "", &dir.join(DLL).display().to_string())?;
-        set(&server, "ThreadingModel", "Apartment")?;
-        // Holds whichever program opens the clips.
-        set(&c(&format!(r"SystemFileAssociations\.mlv\{THUMBNAILS}")), "", &class)?;
-    }
+    set(&c(&format!(r"CLSID\{class}")), "", "MLV thumbnails")?;
+    let server = c(&format!(r"CLSID\{class}\InprocServer32"));
+    set(&server, "", &dir.join(DLL).display().to_string())?;
+    set(&server, "ThreadingModel", "Apartment")?;
+    // Holds whichever program opens the clips.
+    set(&c(&format!(r"SystemFileAssociations\.mlv\{THUMBNAILS}")), "", &class)?;
 
     // Lists the player under Settings > Default apps.
     set(&format!(r"{APP}\Capabilities"), "ApplicationName", "MLV Player")?;
@@ -109,11 +115,21 @@ fn register(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lets the program that had them before open the clips again.
+fn give_back_clips() {
+    let key = format!(r"{CLASSES}\.mlv");
+    if get(HKEY_CURRENT_USER, &key, "").as_deref() == Some(TYPE) {
+        match get(HKEY_CURRENT_USER, APP, PREVIOUS) {
+            Some(p) => drop(set(&key, "", &p)),
+            None => remove_value(&key, ""),
+        }
+    }
+    remove_value(APP, PREVIOUS);
+}
+
 fn unregister() {
     let c = |k: &str| format!(r"{CLASSES}\{k}");
-    if get(HKEY_CURRENT_USER, &c(".mlv"), "").as_deref() == Some(TYPE) {
-        remove_value(&c(".mlv"), "");
-    }
+    give_back_clips();
     remove_value(&c(".mlv"), "PerceivedType");
     remove_value(&c(r".mlv\OpenWithProgids"), TYPE);
     remove_value(r"Software\RegisteredApplications", "MLV Player");
@@ -148,6 +164,7 @@ fn make_shortcut(exe: &Path) -> Result<()> {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&HSTRING::from(exe))?;
+            link.SetIconLocation(&HSTRING::from(exe), 0)?;
             let path = shortcut_path().unwrap_or_default();
             link.cast::<IPersistFile>()?.Save(&HSTRING::from(path.as_path()), true)
         }
@@ -155,13 +172,13 @@ fn make_shortcut(exe: &Path) -> Result<()> {
     save().map_err(|e| format!("Start menu: {e}"))
 }
 
-/// Replaces a file even while a program is using it.
-fn replace(from: &Path, to: &Path) -> Result<()> {
+/// Writes a file even while a program is using the old one.
+fn replace(data: &[u8], to: &Path) -> Result<()> {
     let old = to.with_extension(format!("old{}", std::process::id()));
     if to.exists() {
         std::fs::rename(to, &old).map_err(|e| format!("{}: {e}", to.display()))?;
     }
-    let r = std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", to.display()));
+    let r = std::fs::write(to, data).map_err(|e| format!("{}: {e}", to.display()));
     if r.is_err() {
         let _ = std::fs::rename(&old, to);
     }
@@ -178,21 +195,6 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// VLC's scripts start programs with a path in the old 8-bit encoding.
-fn plain_path(p: &Path) -> String {
-    let text = p.display().to_string();
-    if text.is_ascii() {
-        return text;
-    }
-    let long = HSTRING::from(p);
-    let mut buf = [0u16; 1024];
-    // SAFETY: the length comes with the slice.
-    let n = unsafe { GetShortPathNameW(PCWSTR(long.as_ptr()), Some(&mut buf)) } as usize;
-    if n == 0 || n > buf.len() { text } else { String::from_utf16_lossy(&buf[..n]) }
-}
-
-// ------------------------------------------------------------- other players
-
 /// Folder of a program that is installed or has been used to open files.
 fn find_program(exe: &str) -> Option<PathBuf> {
     let paths = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
@@ -208,110 +210,73 @@ fn find_program(exe: &str) -> Option<PathBuf> {
     known.chain(search).find(|p| p.is_file())?.parent().map(PathBuf::from)
 }
 
-fn mpv_script() -> &'static str {
-    include_str!("../scripts/mlv-player.lua")
-}
-
-struct Script {
-    player: &'static str,
-    file: PathBuf,
-    text: String,
-}
-
-/// Scripts for the players on this computer, or for all when removing.
-fn scripts(dir: &Path, all: bool) -> Result<Vec<Script>> {
-    let mut out = vec![];
-    let data = folder("APPDATA")?;
-    let exe = dir.join(EXE);
-    for (player, program, name) in [("mpv", "mpv.exe", "mpv"), ("mpv.net", "mpvnet.exe", "mpv.net")] {
-        let home = find_program(program);
-        let portable = home.as_ref().map(|h| h.join("portable_config")).filter(|p| p.is_dir());
-        let settings = data.join(name);
-        let text = mpv_script().replace("@PROGRAM@", &exe.display().to_string());
-        let mut add = |base: PathBuf| {
-            out.push(Script { player, file: base.join("scripts").join("mlv-player.lua"), text: text.clone() })
-        };
-        if all {
-            portable.into_iter().for_each(&mut add);
-            add(settings);
-        } else if let Some(p) = portable {
-            add(p);
-        } else if home.is_some() || settings.is_dir() {
-            add(settings);
+/// Versions 0.2.0 and 0.2.1 gave mpv, mpv.net and VLC a script to open clips.
+fn remove_old_scripts(dir: &Path) {
+    let Ok(data) = folder("APPDATA") else { return };
+    let mut files = vec![data.join(r"vlc\lua\playlist\mlv-player.lua")];
+    for (program, name) in [("mpv.exe", "mpv"), ("mpvnet.exe", "mpv.net")] {
+        let portable = find_program(program).map(|h| h.join("portable_config"));
+        files.extend([Some(data.join(name)), portable].into_iter().flatten().map(|d| d.join(r"scripts\mlv-player.lua")));
+    }
+    for f in files {
+        // Only ours.
+        if std::fs::read_to_string(&f).is_ok_and(|t| t.contains("opens Magic Lantern .MLV clips through MLV Player")) {
+            let _ = std::fs::remove_file(f);
         }
     }
-    let settings = data.join("vlc");
-    let installed = ["ProgramFiles", "ProgramFiles(x86)"]
-        .iter()
-        .any(|v| folder(v).is_ok_and(|p| p.join(r"VideoLAN\VLC\vlc.exe").is_file()));
-    if all || installed || settings.is_dir() {
-        let text = include_str!("../scripts/vlc-playlist.lua")
-            .replace("@PROGRAM@", &plain_path(&exe))
-            .replace("@FOLDER@", &(plain_path(dir) + "\\"));
-        out.push(Script { player: "VLC", file: settings.join(r"lua\playlist\mlv-player.lua"), text });
+    for f in ["vlc-reply.txt", "vlc-request.txt"] {
+        let _ = std::fs::remove_file(dir.join(f));
     }
-    Ok(out)
 }
 
 // ------------------------------------------------------------------ commands
 
-fn target() -> Result<PathBuf> {
+/// Where the player goes.
+pub fn target() -> Result<PathBuf> {
     Ok(folder("LOCALAPPDATA")?.join(r"Programs\MLV Player"))
 }
 
-/// Returns what to tell the user.
-pub fn install() -> Result<String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let from = exe.parent().ok_or("no program folder")?;
+/// Whether the player is installed, and if so, whether it opens clips.
+pub fn installed() -> Option<bool> {
+    get(HKEY_CURRENT_USER, UNINSTALL, "DisplayVersion")?;
+    Some(get(HKEY_CURRENT_USER, &format!(r"{CLASSES}\.mlv"), "").as_deref() == Some(TYPE))
+}
+
+/// True when the user has told Windows to open clips with something else. Only
+/// the user can change that.
+pub fn overruled() -> bool {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.mlv";
+    [r"UserChoiceLatest\ProgId", "UserChoice"]
+        .iter()
+        .filter_map(|k| get(HKEY_CURRENT_USER, &format!(r"{key}\{k}"), "ProgId"))
+        .any(|p| p != TYPE && !p.eq_ignore_ascii_case(&format!(r"Applications\{EXE}")))
+}
+
+/// Installs or updates. Returns the path of the installed player.
+pub fn install(player: &[u8], thumbnails: &[u8], open_clips: bool) -> Result<PathBuf> {
     let dir = target()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     sweep(&dir);
-    let same = from.canonicalize().ok() == dir.canonicalize().ok();
-    if !same {
-        replace(&exe, &dir.join(EXE))?;
-        for f in [DLL, "README.md", "LICENSE"] {
-            if from.join(f).is_file() {
-                replace(&from.join(f), &dir.join(f))?;
-            }
-        }
-    }
-    register(&dir)?;
-    let mut text = String::from("Double-click an .MLV clip to play it.");
-    if dir.join(DLL).is_file() {
-        text += " File Explorer shows thumbnails of your clips.";
-    }
-    let (mut players, mut problems) = (vec![], vec![]);
-    for s in scripts(&dir, false)? {
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(s.file.parent().unwrap())?;
-            std::fs::write(&s.file, &s.text)
-        };
-        match write() {
-            Ok(()) => players.push(s.player),
-            Err(e) => problems.push(format!("{}: {e}", s.player)),
-        }
-    }
-    problems.extend(make_shortcut(&dir.join(EXE)).err());
+    let exe = dir.join(EXE);
+    replace(player, &exe)?;
+    replace(thumbnails, &dir.join(DLL))?;
+    replace(include_bytes!("../LICENSE"), &dir.join("LICENSE"))?;
+    let _ = std::fs::remove_file(dir.join("README.md"));
+    remove_old_scripts(&dir);
+    register(&dir, open_clips)?;
+    make_shortcut(&exe)?;
     refresh_explorer();
-    if !players.is_empty() {
-        text += &format!("\n\nThese players open them too: {}.", players.join(", "));
-    }
-    if !problems.is_empty() {
-        text += &format!("\n\nThis part didn't work:\n{}", problems.join("\n"));
-    }
-    Ok(text)
+    Ok(exe)
 }
 
-pub fn uninstall() -> Result<String> {
+pub fn uninstall() -> Result<()> {
     let dir = target()?;
     unregister();
-    for s in scripts(&dir, true)? {
-        let _ = std::fs::remove_file(s.file);
-    }
+    remove_old_scripts(&dir);
     let _ = std::fs::remove_file(shortcut_path()?);
     refresh_explorer();
     sweep(&dir);
-    for f in [DLL, "README.md", "LICENSE", "vlc-reply.txt", "vlc-request.txt"] {
+    for f in [DLL, "LICENSE", "README.md"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     // A program can't delete itself while it runs. Only empty folders go.
@@ -326,5 +291,5 @@ pub fn uninstall() -> Result<String> {
         .current_dir(std::env::temp_dir())
         .creation_flags(NO_WINDOW)
         .spawn();
-    Ok("MLV Player was removed. Your clips were not touched.".into())
+    Ok(())
 }

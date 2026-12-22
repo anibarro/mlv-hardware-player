@@ -6,7 +6,6 @@ use mlvplay::color;
 use mlvplay::gpu::{Gpu, headless};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Auto, Curve, Demosaic, Fixes, Look};
-use mlvplay::stream::Virtual;
 use mlvplay::synth::{self, Spec};
 use mlvplay::thumbnail;
 use std::path::PathBuf;
@@ -251,41 +250,6 @@ fn damaged_files_open_as_far_as_possible() {
     }
 }
 
-/// The bytes other players see: sizes add up, the index points at clusters,
-/// and any part read on its own equals the same part of the whole.
-#[test]
-fn virtual_file_is_consistent() {
-    let dir = Temp::new("virtual");
-    let spec = Spec { frames: 8, audio: true, dropped: vec![3, 4], ..plain() };
-    let v = Virtual::new(dir.clip(&spec));
-    let read = |a: u64, b: u64| {
-        let mut o = vec![];
-        v.copy(a..b, &mut o).unwrap();
-        o
-    };
-    let all = read(0, v.len());
-    assert_eq!(all.len() as u64, v.len());
-    for (a, b) in [(0, 10), (100, 900), (5, v.len() / 2), (v.len() / 3, v.len() / 3 + 7), (v.len() - 1, v.len())] {
-        assert_eq!(read(a, b), all[a as usize..b as usize], "{a}..{b}");
-    }
-
-    // Every number in the file is stored in eight bytes after its size.
-    let number = |b: &[u8]| u64::from_be_bytes(b[..8].try_into().unwrap());
-    let segment = all.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).unwrap() + 12;
-    assert_eq!(number(&all[segment - 8..]) & !(0xff << 56), (all.len() - segment) as u64);
-    let cues = all.windows(4).position(|w| w == [0x1c, 0x53, 0xbb, 0x6b]).unwrap() + 12;
-    let end = cues + (number(&all[cues - 8..]) & !(0xff << 56)) as usize;
-    let mut found = 0;
-    for i in cues..end - 9 {
-        if all[i] == 0xf1 && all[i + 1] == 1 && all[i + 8] == 8 {
-            let at = segment + number(&all[i + 9..]) as usize;
-            assert_eq!(all[at..at + 4], [0x1f, 0x43, 0xb6, 0x75]);
-            found += 1;
-        }
-    }
-    assert_eq!(found, 6);
-}
-
 #[test]
 fn thumbnail_matches_the_player() {
     let dir = Temp::new("thumbnail");
@@ -307,45 +271,34 @@ fn thumbnail_matches_the_player() {
     }
 }
 
+/// Shrinking must not mix clipped and unclipped pixels before the clipped ones
+/// are turned white.
 #[test]
-fn video_has_the_colours_of_the_picture() {
-    let dir = Temp::new("i420");
-    let clip = dir.clip(&Spec { width: 648, height: 362, ..plain() });
+fn small_pictures_keep_highlights_white() {
+    let dir = Temp::new("small");
+    let clip = dir.clip(&plain());
+    let look = clip.default_look();
     let (_, device, queue) = headless().unwrap();
     let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
     gpu.set_clip(&clip).unwrap();
-    let look = clip.default_look();
-    // Not a multiple of four, which the packing has to cope with.
-    let (w, h) = (646, 362);
-    let mut show = |i: usize| {
-        let f = clip.decode(i).unwrap();
-        gpu.upload(&f);
-        gpu.develop(&clip, &f, &Fixes::default());
-        let rgba = gpu.render_image(&clip, &look, w, h).unwrap();
-        (rgba, gpu.start_i420(&clip, &look, w, h))
-    };
-    // Both are under way at once.
-    let (a, b) = (show(0), show(2));
-    for (rgba, pending) in [b, a] {
-        let yuv = gpu.finish_i420(pending).unwrap();
-        let (w, h) = (w as usize, h as usize);
-        assert_eq!(yuv.len(), w * h * 3 / 2);
-        for y in (0..h).step_by(2) {
-            for x in (0..w).step_by(2) {
-                let px = |y: usize| &rgba[(y * w + x) * 4..][..3];
-                let mean: Vec<f32> = px(y).iter().zip(px(y + 1)).map(|(a, b)| (*a as f32 + *b as f32) / 2.0).collect();
-                let dot = |k: [f32; 3], v: &[f32]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
-                let top: Vec<f32> = px(y).iter().map(|&v| v as f32).collect();
-                let c = y / 2 * (w / 2) + x / 2;
-                let want = [
-                    (yuv[y * w + x], 16.0 + dot([0.18259, 0.61423, 0.06201], &top)),
-                    (yuv[w * h + c], 128.0 + dot([-0.10064, -0.33857, 0.43922], &mean)),
-                    (yuv[w * h * 5 / 4 + c], 128.0 + dot([0.43922, -0.39894, -0.04027], &mean)),
-                ];
-                for (got, want) in want {
-                    assert!((got as f32 - want).abs() < 1.0, "{x} {y}: {got} {want}");
-                }
-            }
-        }
+    let mut f = clip.decode(0).unwrap();
+    // Neutral stripes, eight pixels wide each: blown and dark.
+    let (w, h) = (clip.mlv.width as usize, clip.mlv.height as usize);
+    let g = color::transform(clip.camera, look.kelvin as f64, look.tint as f64).gains;
+    let (black, range) = (clip.mlv.black as f32, (clip.mlv.white - clip.mlv.black) as f32);
+    let px = (0..w * h).map(|i| {
+        let (x, y) = (i % w, i / w);
+        let level = if x / 8 % 2 == 0 { 9.0 } else { 0.05 };
+        (black + (level / g[(x & 1) + (y & 1)]).min(1.0) * range) as u16
+    });
+    f.samples = mlvplay::decode::Samples::Unpacked(px.collect());
+    f.bits = 16;
+    gpu.upload(&f);
+    gpu.develop(&clip, &f, &Fixes { enabled: false, ..Fixes::default() });
+    // One pixel for a pair of stripes.
+    let img = gpu.render_image(&clip, &look, w as u32 / 16, h as u32 / 16).unwrap();
+    for p in img.chunks_exact(4) {
+        let (lo, hi) = (p[..3].iter().min().unwrap(), p[..3].iter().max().unwrap());
+        assert!(*lo > 100 && hi - lo < 12, "{p:?}");
     }
 }

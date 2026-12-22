@@ -22,7 +22,7 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
     let (w, h) = (clip.mlv.width as usize, clip.mlv.height as usize);
     let (dw, dh) = clip.display_size();
     let dual = clip.analysis.dual_iso;
-    // Two of every four rows are left out of dual ISO frames.
+    // Dual ISO frames give one colour cell for every four rows.
     let rows = if dual.is_some() { 4.0 } else { 2.0 };
     let k = (max as f32 / dw.max(dh)).min(w as f32 / 2.0 / dw).min(h as f32 / rows / dh);
     let (tw, th) = (((dw * k) as usize).max(1), ((dh * k) as usize).max(1));
@@ -45,15 +45,27 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
     for y in (first..h - 1).step_by(step) {
         let row = y * th / h * tw;
         for x in (0..w - 1).step_by(2) {
-            let mut cell = [(0f32, 0u32); 3];
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let (x, y) = (x + dx, y + dy);
-                let i = y * w + x;
-                if !mask.get(i) {
-                    let v = (raw[i] as f32 - clip.mlv.black as f32) * scale;
-                    let c = &mut cell[(x & 1) + (y & 1)];
-                    c.0 += (v * gain[x & 7]).min(white) / white;
-                    c.1 += 1;
+            let cell_at = |y: usize| {
+                let (mut cell, mut top) = ([(0f32, 0u32); 3], 0f32);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (x, y) = (x + dx, y + dy);
+                    let i = y * w + x;
+                    if !mask.get(i) {
+                        let v = ((raw[i] as f32 - clip.mlv.black as f32) * scale * gain[x & 7]).min(white);
+                        let c = &mut cell[(x & 1) + (y & 1)];
+                        c.0 += v / white;
+                        c.1 += 1;
+                        top = top.max(v / white);
+                    }
+                }
+                (cell, top)
+            };
+            let mut cell = cell_at(y).0;
+            // The brighter exposure has far less noise, as long as it isn't blown.
+            if let Some(d) = dual.filter(|_| y + 3 < h) {
+                let (bright, top) = cell_at(y + 2);
+                if top < 0.8 {
+                    cell = bright.map(|(v, n)| ((v - n as f32 * d.offset / white) / d.gain, n));
                 }
             }
             for c in 0..3 {

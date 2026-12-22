@@ -1,8 +1,8 @@
 [workspace]
-members = ["explorer"]
+members = ["explorer", "setup"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -30,7 +30,9 @@ required-features = ["player"]
 default = ["player"]
 # Everything that needs a window, sound or a graphics card. The File Explorer
 # add-on does without, which keeps it small.
-player = ["dep:cpal", "dep:eframe", "dep:env_logger", "dep:pollster", "dep:rfd", "dep:windows"]
+player = ["dep:cpal", "dep:eframe", "dep:env_logger", "dep:pollster", "dep:rfd", "setup"]
+# Installing and removing the player on Windows.
+setup = ["dep:windows"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -43,6 +45,9 @@ half = "2"
 png = "0.18"
 pollster = { version = "0.4", optional = true }
 rfd = { version = "0.18", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

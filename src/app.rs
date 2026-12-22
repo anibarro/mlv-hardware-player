@@ -33,6 +33,7 @@ pub fn run(file: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MLV Player")
+            .with_icon(icon())
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([480.0, 320.0])
             .with_drag_and_drop(true),
@@ -41,6 +42,16 @@ pub fn run(file: Option<PathBuf>) -> Result<(), String> {
     };
     eframe::run_native("mlv-player", options, Box::new(|cc| Ok(Box::new(App::new(cc, file)?))))
         .map_err(|e| format!("Couldn't start the player: {e}"))
+}
+
+fn icon() -> egui::IconData {
+    let mut png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png")))
+        .read_info()
+        .expect("built-in icon");
+    let (width, height) = png.info().size();
+    let mut rgba = vec![0; width as usize * height as usize * 4];
+    png.next_frame(&mut rgba).expect("built-in icon");
+    egui::IconData { rgba, width, height }
 }
 
 pub fn save_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {

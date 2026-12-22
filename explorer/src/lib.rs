@@ -1,6 +1,5 @@
 //! Thumbnails for File Explorer: a COM server that Windows loads into a helper
-//! process of its own, never into Explorer itself. VLC's script also uses this
-//! library, to start MLV Player without a command window flashing up.
+//! process of its own, never into Explorer itself.
 #![cfg(windows)]
 
 use mlvplay::mlv::{Mlv, Source};
@@ -15,7 +14,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER, E_UNEXPECTED, ERROR_ALREADY_INITIALIZED,
-    HMODULE, S_FALSE, S_OK,
+    S_FALSE, S_OK,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP,
@@ -23,15 +22,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     IClassFactory, IClassFactory_Impl, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
 };
-use windows::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
-    GetModuleHandleExW,
-};
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithStream, IInitializeWithStream_Impl};
 use windows::Win32::UI::Shell::{IThumbnailProvider, IThumbnailProvider_Impl, WTS_ALPHATYPE, WTSAT_RGB};
-use windows::core::{BOOL, Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{BOOL, Error, GUID, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
-/// Also written to the registry by `mlv-player --install`.
+/// Also written to the registry by the setup program.
 const CLASS: GUID = GUID::from_u128(mlvplay::EXPLORER_CLASS);
 
 /// Objects alive, so that Windows knows when it can unload the library.
@@ -220,38 +215,4 @@ pub unsafe extern "system" fn DllGetClassObject(class: *const GUID, iid: *const 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     if ALIVE.load(Ordering::SeqCst) == 0 { S_OK } else { S_FALSE }
-}
-
-/// Called by `vlc-playlist.lua`, which leaves the clip's address in
-/// `vlc-request.txt` beside this library and expects the answer in
-/// `vlc-reply.txt`. Has the signature of a Lua function that returns nothing,
-/// and doesn't touch the Lua state.
-#[unsafe(no_mangle)]
-pub extern "C" fn open_for_vlc(_lua: *mut c_void) -> i32 {
-    let _ = std::panic::catch_unwind(|| {
-        let dir = own_folder()?;
-        let request = dir.join("vlc-request.txt");
-        let clip = std::fs::read_to_string(&request).ok()?;
-        let _ = std::fs::remove_file(request);
-        std::process::Command::new(dir.join("mlv-player.exe"))
-            .arg("--write-to")
-            .arg(dir.join("vlc-reply.txt"))
-            .args(["--serve", clip.trim()])
-            .status()
-            .ok()
-    });
-    0
-}
-
-fn own_folder() -> Option<PathBuf> {
-    let mut module = HMODULE::default();
-    let mut buf = [0u16; 1024];
-    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    // SAFETY: with this flag the "name" is any address inside the library.
-    let n = unsafe {
-        GetModuleHandleExW(flags, PCWSTR(own_folder as *const () as *const u16), &mut module).ok()?;
-        GetModuleFileNameW(Some(module), &mut buf)
-    } as usize;
-    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
-    path.parent().map(PathBuf::from)
 }

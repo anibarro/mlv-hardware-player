@@ -99,22 +99,6 @@ struct Images {
     offsets: wgpu::Buffer,
 }
 
-/// Buffers for one picture on its way back from the graphics card.
-struct Slot {
-    size: (u32, u32),
-    view: wgpu::TextureView,
-    video: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    group: wgpu::BindGroup,
-}
-
-/// A picture the graphics card is still working on.
-pub struct Pending {
-    slot: Slot,
-    submission: wgpu::SubmissionIndex,
-    mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-}
-
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -128,8 +112,6 @@ pub struct Gpu {
     lut_size: u32,
     images: Option<Images>,
     draw_group: Option<wgpu::BindGroup>,
-    to_i420: wgpu::ComputePipeline,
-    free_slots: Vec<Slot>,
 }
 
 /// Limits to request: defaults, raised where large sensors need it.
@@ -247,15 +229,6 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
-        let i420 = device.create_shader_module(wgpu::include_wgsl!("shaders/i420.wgsl"));
-        let to_i420 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("i420"),
-            layout: None,
-            module: &i420,
-            entry_point: Some("i420"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -281,8 +254,6 @@ impl Gpu {
             lut_size: 0,
             images: None,
             draw_group: None,
-            to_i420,
-            free_slots: vec![],
         }
     }
 
@@ -538,95 +509,6 @@ impl Gpu {
             })
             .forget_lifetime();
         self.paint(&mut pass);
-    }
-
-    fn new_slot(&self, w: u32, h: u32) -> Slot {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("picture"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: Tf::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        // From 0..1 to the 219 and 224 steps of limited range.
-        let (r, b) = (0.2126, 0.0722);
-        let g = 1.0 - r - b;
-        let y = [r, g, b].map(|v: f32| v * 219.0);
-        let cb = [-r, -g, 1.0 - b].map(|v| v * 112.0 / (1.0 - b));
-        let cr = [1.0 - r, -g, -b].map(|v| v * 112.0 / (1.0 - r));
-        let mut params = bytemuck::cast_slice::<u32, u8>(&[w, h, 0, 0]).to_vec();
-        for k in [y, cb, cr] {
-            params.extend(bytemuck::cast_slice::<f32, u8>(&[k[0], k[1], k[2], 0.0]));
-        }
-        let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("i420 params"),
-            contents: &params,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let buffer = |label, usage| {
-            let size = (w as u64 * h as u64 / 2 * 3).next_multiple_of(4);
-            self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
-        };
-        let video = buffer("i420", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let readback = buffer("i420 readback", wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("i420"),
-            layout: &self.to_i420.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 2, resource: video.as_entire_binding() },
-            ],
-        });
-        Slot { size: (w, h), view, video, readback, group }
-    }
-
-    /// Starts drawing the developed frame as I420 video, BT.709 and limited
-    /// range. Both sides must be even. Returns at once; more frames can be
-    /// started before this one is collected.
-    pub fn start_i420(&mut self, clip: &Clip, look: &Look, w: u32, h: u32) -> Pending {
-        self.prepare(clip, look, &Viewport::full(w, h));
-        let slot = match self.free_slots.iter().position(|s| s.size == (w, h)) {
-            Some(i) => self.free_slots.swap_remove(i),
-            None => self.new_slot(w, h),
-        };
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        self.paint_into(&mut enc, &slot.view);
-        // Submitted on its own: the software driver of Mesa 23.2 doesn't
-        // wait for the drawing when both are in one command buffer.
-        self.queue.submit([enc.finish()]);
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.to_i420);
-            pass.set_bind_group(0, &slot.group, &[]);
-            // Rows of 1024 groups, as the shader expects.
-            let groups = (slot.video.size() / 4).div_ceil(64) as u32;
-            pass.dispatch_workgroups(groups.min(1024), groups.div_ceil(1024), 1);
-        }
-        enc.copy_buffer_to_buffer(&slot.video, 0, &slot.readback, 0, slot.video.size());
-        let submission = self.queue.submit([enc.finish()]);
-        let (tx, mapped) = std::sync::mpsc::channel();
-        slot.readback.map_async(wgpu::MapMode::Read, .., move |r| drop(tx.send(r)));
-        Pending { slot, submission, mapped }
-    }
-
-    /// Waits for a picture and copies it out.
-    pub fn finish_i420(&mut self, p: Pending) -> Result<Vec<u8>, String> {
-        let wait = wgpu::PollType::Wait { submission_index: Some(p.submission), timeout: None };
-        self.device.poll(wait).map_err(|e| e.to_string())?;
-        p.mapped.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        let (w, h) = p.slot.size;
-        let data = p.slot.readback.get_mapped_range(..).map_err(|e| e.to_string())?;
-        let out = data[..w as usize * h as usize / 2 * 3].to_vec();
-        drop(data);
-        p.slot.readback.unmap();
-        self.free_slots.push(p.slot);
-        Ok(out)
     }
 
     /// Draws into an RGBA image in memory. The target format given to

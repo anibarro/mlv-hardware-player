@@ -18,32 +18,19 @@ and Linux and Metal on macOS, with DirectX 12 as the fallback on Windows.
 
 Not supported: LZMA, delta and JPEG 2000 compressed MLVs, and `.mcraw`.
 
-## Clips in Windows and in other players
+## Installing on Windows
 
-On Windows, unzip the download and double-click `Install.cmd`. It needs no
-administrator, and puts everything in your own user folder:
+Run `mlv-player-setup.exe`. It copies the player to
+`%LOCALAPPDATA%\Programs\MLV Player`, which needs no administrator, and the
+setup file can be deleted afterwards. It adds:
 
-- A double click on an `.MLV` file plays it. If another program already opens
-  MLV files, that choice stays; change it with **Open with**.
-- File Explorer shows thumbnails.
-- mpv, mpv.net and VLC open `.MLV` files too, with sound, seeking and all
-  automatic fixes. Install again after adding one of these players.
+- an entry in the Start menu, and one under Settings > Apps to remove it again;
+- thumbnails of `.MLV` clips in File Explorer;
+- if you leave the box ticked, `.MLV` files open in the player with a double
+  click. Run the setup again to change that.
 
-Remove it under Settings > Apps, or with `mlv-player --uninstall`.
-
-mpv and VLC can't develop raw video, so a small script in their settings folder
-asks MLV Player to do it. MLV Player then offers the clip, to this computer
-only, as a video file that is made while it is read. `mlv-player --serve
-clip.MLV` prints the address of such a file, for any player that opens network
-addresses. It closes half an hour after the last use.
-
-On Linux and macOS, copy the scripts `mlv-player.lua` (to `scripts` in mpv's
-settings folder) and `vlc-playlist.lua` (to `lua/playlist` in VLC's) and replace
-`@PROGRAM@` with the path of `mlv-player`, and `@FOLDER@` with a folder VLC
-may write to, ending in a slash.
-
-The Media Player app of Windows 11 can't be extended this way: it only opens a
-fixed list of file types.
+`mlv-player-setup --quiet` installs without asking, and `--no-association`
+leaves `.MLV` files alone.
 
 ## Fixes
 
@@ -103,8 +90,14 @@ cargo build --release
 cargo test --release
 ```
 
-The thumbnail add-on for Windows is built with `cargo build --release -p
-mlv-explorer`.
+The Windows setup program packs the player and the thumbnail add-on, so it is
+built last:
+
+```
+cargo build --release
+cargo build --release -p mlv-explorer
+cargo build --release -p mlv-setup
+```
 
 Linux also needs the ALSA headers (`libasound2-dev`). The tests need a graphics
 device, and a software one such as Mesa's llvmpipe will do. They write their own

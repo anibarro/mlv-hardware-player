@@ -13,15 +13,13 @@ pub mod decode;
 pub mod focus;
 #[cfg(feature = "player")]
 pub mod gpu;
-#[cfg(all(windows, feature = "player"))]
+#[cfg(all(windows, feature = "setup"))]
 pub mod install;
 pub mod lj92;
 pub mod lut;
 pub mod mlv;
 pub mod player;
 pub mod settings;
-#[cfg(feature = "player")]
-pub mod stream;
 pub mod synth;
 pub mod thumbnail;
 
