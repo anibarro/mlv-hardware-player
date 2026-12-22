@@ -322,7 +322,7 @@ fn video_has_the_colours_of_the_picture() {
         gpu.upload(&f);
         gpu.develop(&clip, &f, &Fixes::default());
         let rgba = gpu.render_image(&clip, &look, w, h).unwrap();
-        (rgba, gpu.start_i420(&clip, &look, w, h, true))
+        (rgba, gpu.start_i420(&clip, &look, w, h))
     };
     // Both are under way at once.
     let (a, b) = (show(0), show(2));

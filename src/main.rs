@@ -4,7 +4,6 @@ use mlvplay::gpu::{self, Gpu};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Demosaic, Fixes, Look};
 use mlvplay::{app, lut, stream, thumbnail};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,8 +12,6 @@ const HELP: &str = "MLV Player: plays Magic Lantern raw video
 usage: mlv-player [FILE.MLV]            open the player
        mlv-player --info FILE           describe a clip
        mlv-player --snapshot OUT.png FILE [--frame N]
-       mlv-player --y4m FILE [> out]    decode to a YUV4MPEG2 stream, for
-                                        'mlv-player --y4m a.MLV | vlc -'
        mlv-player --bench FILE          measure decoding and GPU speed
        mlv-player --serve FILE          print an address where other players on
                                         this computer can open the clip
@@ -59,7 +56,8 @@ fn parse() -> Result<Args, String> {
             v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
         }
         match name.as_str() {
-            "--info" | "--y4m" | "--bench" | "--serve" | "--serve-here" | "--install" | "--uninstall" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--info" | "--bench" | "--serve" | "--serve-here" | "--install" | "--uninstall" | "--help" | "-h"
+            | "--version" => a.command = Some(name),
             "--snapshot" | "--thumbnail" => {
                 a.out = Some(value()?.into());
                 a.command = Some(name);
@@ -119,7 +117,6 @@ fn main() {
             match c {
                 "--info" => info(file),
                 "--snapshot" => snapshot(&a, file),
-                "--y4m" => y4m(&a, file),
                 "--serve" => serve(&a, file),
                 "--serve-here" => serve_here(file),
                 "--thumbnail" => thumbnail(&a, file),
@@ -177,8 +174,7 @@ impl Offline {
         look.exposure += a.look.exposure;
         let (w, h) = clip.display_size();
         let k = a.width.map_or(1.0, |v| v as f32 / w);
-        // Even sizes, as video formats want.
-        let size = ((w * k / 2.0).round() as u32 * 2, (h * k / 2.0).round() as u32 * 2);
+        let size = ((w * k).round() as u32, (h * k).round() as u32);
         if size.0.max(size.1) > 8192 {
             return Err(format!("{}x{} is too large, use --width", size.0, size.1));
         }
@@ -191,17 +187,6 @@ impl Offline {
         self.gpu.develop(&self.clip, &f, &self.fixes);
         self.gpu.render_image(&self.clip, &self.look, self.size.0, self.size.1)
     }
-
-    /// I420. The stream can't name its matrix, so use the one players assume
-    /// for the size: BT.709 for HD and BT.601 for anything smaller.
-    fn video(&mut self, index: usize) -> Result<Vec<u8>, String> {
-        let f = self.clip.decode(index)?;
-        self.gpu.upload(&f);
-        self.gpu.develop(&self.clip, &f, &self.fixes);
-        let (w, h) = self.size;
-        let p = self.gpu.start_i420(&self.clip, &self.look, w, h, h > 576);
-        self.gpu.finish_i420(p)
-    }
 }
 
 fn snapshot(a: &Args, file: &Path) -> Result<(), String> {
@@ -209,34 +194,6 @@ fn snapshot(a: &Args, file: &Path) -> Result<(), String> {
     let last = o.clip.mlv.frames.len() - 1;
     let img = o.render(a.frame.min(last))?;
     app::save_png(a.out.as_deref().unwrap(), &img, o.size.0, o.size.1)
-}
-
-fn y4m(a: &Args, file: &Path) -> Result<(), String> {
-    let mut o = Offline::new(a, file)?;
-    let (w, h) = (o.size.0 as usize, o.size.1 as usize);
-    let mut out = BufWriter::new(std::io::stdout().lock());
-    let fps = (o.clip.mlv.fps * 1000.0).round() as u32;
-    let io = |e: std::io::Error| e.to_string();
-    writeln!(out, "YUV4MPEG2 W{w} H{h} F{fps}:1000 Ip A1:1 C420mpeg2").map_err(io)?;
-    let mut last = None;
-    for slot in 0..o.clip.mlv.duration_slots() {
-        let i = o.clip.mlv.frame_at_slot(slot);
-        if last.as_ref().is_none_or(|(n, _)| *n != i) {
-            match o.video(i) {
-                Ok(yuv) => last = Some((i, yuv)),
-                Err(e) => eprintln!("{e}"), // repeat the previous picture
-            }
-        }
-        if let Some((_, yuv)) = &last {
-            let r = out.write_all(b"FRAME\n").and_then(|_| out.write_all(yuv));
-            match r {
-                // The player on the other end was closed.
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
-                r => r.map_err(io)?,
-            }
-        }
-    }
-    out.flush().map_err(io)
 }
 
 fn bench(a: &Args, file: &Path) -> Result<(), String> {

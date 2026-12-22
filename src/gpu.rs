@@ -102,7 +102,6 @@ struct Images {
 /// Buffers for one picture on its way back from the graphics card.
 struct Slot {
     size: (u32, u32),
-    bt709: bool,
     view: wgpu::TextureView,
     video: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -541,7 +540,7 @@ impl Gpu {
         self.paint(&mut pass);
     }
 
-    fn new_slot(&self, w: u32, h: u32, bt709: bool) -> Slot {
+    fn new_slot(&self, w: u32, h: u32) -> Slot {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("picture"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -554,7 +553,7 @@ impl Gpu {
         });
         let view = texture.create_view(&Default::default());
         // From 0..1 to the 219 and 224 steps of limited range.
-        let (r, b) = if bt709 { (0.2126, 0.0722) } else { (0.299, 0.114) };
+        let (r, b) = (0.2126, 0.0722);
         let g = 1.0 - r - b;
         let y = [r, g, b].map(|v: f32| v * 219.0);
         let cb = [-r, -g, 1.0 - b].map(|v| v * 112.0 / (1.0 - b));
@@ -583,18 +582,17 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 2, resource: video.as_entire_binding() },
             ],
         });
-        Slot { size: (w, h), bt709, view, video, readback, group }
+        Slot { size: (w, h), view, video, readback, group }
     }
 
-    /// Starts drawing the developed frame as I420 video, limited range, with
-    /// BT.709 or BT.601 colours. Both sides must be even. Returns at once; more
-    /// frames can be started before this one is collected.
-    pub fn start_i420(&mut self, clip: &Clip, look: &Look, w: u32, h: u32, bt709: bool) -> Pending {
+    /// Starts drawing the developed frame as I420 video, BT.709 and limited
+    /// range. Both sides must be even. Returns at once; more frames can be
+    /// started before this one is collected.
+    pub fn start_i420(&mut self, clip: &Clip, look: &Look, w: u32, h: u32) -> Pending {
         self.prepare(clip, look, &Viewport::full(w, h));
-        let fits = |s: &Slot| s.size == (w, h) && s.bt709 == bt709;
-        let slot = match self.free_slots.iter().position(fits) {
+        let slot = match self.free_slots.iter().position(|s| s.size == (w, h)) {
             Some(i) => self.free_slots.swap_remove(i),
-            None => self.new_slot(w, h, bt709),
+            None => self.new_slot(w, h),
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.paint_into(&mut enc, &slot.view);

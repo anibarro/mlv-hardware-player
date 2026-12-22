@@ -39,8 +39,8 @@ addresses. It closes half an hour after the last use.
 
 On Linux and macOS, copy the scripts `mlv-player.lua` (to `scripts` in mpv's
 settings folder) and `vlc-playlist.lua` (to `lua/playlist` in VLC's) and replace
-`@PROGRAM@` with the path of `mlv-player`, and `@REPLY@` with a file VLC may
-write to.
+`@PROGRAM@` with the path of `mlv-player`, and `@FOLDER@` with a folder VLC
+may write to, ending in a slash.
 
 The Media Player app of Windows 11 can't be extended this way: it only opens a
 fixed list of file types.
@@ -87,12 +87,10 @@ or MLVApp, named like `80000331_1808x1190.fpm`, beside the clip or the program.
 ```
 mlv-player --info clip.MLV
 mlv-player --snapshot frame.png --frame 100 clip.MLV
-mlv-player --y4m clip.MLV | vlc -
 mlv-player --bench clip.MLV
 ```
 
-`--y4m` turns a clip into plain video that VLC, mpv and FFmpeg can read, without
-sound. Run `mlv-player --help` for the options. If the picture is wrong or the
+Run `mlv-player --help` for the options. If the picture is wrong or the
 window doesn't open, try another graphics API with `WGPU_BACKEND=dx12` or
 `WGPU_BACKEND=vulkan`.
 

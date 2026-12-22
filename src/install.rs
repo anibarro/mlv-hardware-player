@@ -245,10 +245,9 @@ fn scripts(dir: &Path, all: bool) -> Result<Vec<Script>> {
         .iter()
         .any(|v| folder(v).is_ok_and(|p| p.join(r"VideoLAN\VLC\vlc.exe").is_file()));
     if all || installed || settings.is_dir() {
-        let reply = PathBuf::from(plain_path(dir)).join("vlc-reply.txt");
         let text = include_str!("../scripts/vlc-playlist.lua")
             .replace("@PROGRAM@", &plain_path(&exe))
-            .replace("@REPLY@", &reply.display().to_string());
+            .replace("@FOLDER@", &(plain_path(dir) + "\\"));
         out.push(Script { player: "VLC", file: settings.join(r"lua\playlist\mlv-player.lua"), text });
     }
     Ok(out)
@@ -312,7 +311,7 @@ pub fn uninstall() -> Result<String> {
     let _ = std::fs::remove_file(shortcut_path()?);
     refresh_explorer();
     sweep(&dir);
-    for f in [DLL, "README.md", "LICENSE", "vlc-reply.txt"] {
+    for f in [DLL, "README.md", "LICENSE", "vlc-reply.txt", "vlc-request.txt"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     // A program can't delete itself while it runs. Only empty folders go.

@@ -321,7 +321,7 @@ impl Virtual {
     fn start(&self, d: &mut Developer, f: &Frame) {
         d.gpu.upload(f);
         d.gpu.develop(&self.clip, f, &Fixes::default());
-        let p = d.gpu.start_i420(&self.clip, &self.look, self.size.0, self.size.1, true);
+        let p = d.gpu.start_i420(&self.clip, &self.look, self.size.0, self.size.1);
         d.started.push_back((f.index, p));
     }
 
@@ -457,7 +457,11 @@ impl Server {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         // Seeded by the operating system.
         let secret = format!("{:016x}{:016x}", RandomState::new().hash_one(1), RandomState::new().hash_one(2));
-        Ok(Server { listener, secret, file: Virtual::new(clip), name })
+        let file = Virtual::new(clip);
+        // Better to hear now that there is no usable graphics card. The player
+        // asks for this picture next anyway.
+        file.picture(0)?;
+        Ok(Server { listener, secret, file, name })
     }
 
     pub fn url(&self) -> String {
@@ -482,7 +486,7 @@ impl Server {
                 });
             }
         });
-        let mut released = true;
+        let mut released = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let idle = busy.1.lock().unwrap().elapsed();
