@@ -60,12 +60,10 @@ or MLVApp, named like `80000331_1808x1190.fpm`, beside the clip or the program.
 ```
 mlv-player --info clip.MLV
 mlv-player --snapshot frame.png --frame 100 clip.MLV
-mlv-player --y4m clip.MLV | vlc -
 mlv-player --bench clip.MLV
 ```
 
-`--y4m` turns a clip into plain video that VLC, mpv and FFmpeg can read, without
-sound. Run `mlv-player --help` for the options. If the picture is wrong or the
+Run `mlv-player --help` for the options. If the picture is wrong or the
 window doesn't open, try another graphics API with `WGPU_BACKEND=dx12` or
 `WGPU_BACKEND=vulkan`.
 

@@ -4,7 +4,6 @@ use mlvplay::gpu::{self, Gpu};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Demosaic, Fixes, Look};
 use mlvplay::{app, lut};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,8 +12,6 @@ const HELP: &str = "MLV Player: plays Magic Lantern raw video
 usage: mlv-player [FILE.MLV]            open the player
        mlv-player --info FILE           describe a clip
        mlv-player --snapshot OUT.png FILE [--frame N]
-       mlv-player --y4m FILE [> out]    decode to a YUV4MPEG2 stream, for
-                                        'mlv-player --y4m a.MLV | vlc -'
        mlv-player --bench FILE          measure decoding and GPU speed
 
 options for the commands above:
@@ -52,7 +49,7 @@ fn parse() -> Result<Args, String> {
             v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
         }
         match name.as_str() {
-            "--info" | "--y4m" | "--bench" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--info" | "--bench" | "--help" | "-h" | "--version" => a.command = Some(name),
             "--snapshot" => {
                 a.out = Some(value()?.into());
                 a.command = Some(name);
@@ -104,7 +101,6 @@ fn main() {
             match c {
                 "--info" => info(file),
                 "--snapshot" => snapshot(&a, file),
-                "--y4m" => y4m(&a, file),
                 _ => bench(&a, file),
             }
         }
@@ -159,8 +155,7 @@ impl Offline {
         look.exposure += a.look.exposure;
         let (w, h) = clip.display_size();
         let k = a.width.map_or(1.0, |v| v as f32 / w);
-        // Even sizes, as video formats want.
-        let size = ((w * k / 2.0).round() as u32 * 2, (h * k / 2.0).round() as u32 * 2);
+        let size = ((w * k).round() as u32, (h * k).round() as u32);
         if size.0.max(size.1) > 8192 {
             return Err(format!("{}x{} is too large, use --width", size.0, size.1));
         }
@@ -180,66 +175,6 @@ fn snapshot(a: &Args, file: &Path) -> Result<(), String> {
     let last = o.clip.mlv.frames.len() - 1;
     let img = o.render(a.frame.min(last))?;
     app::save_png(a.out.as_deref().unwrap(), &img, o.size.0, o.size.1)
-}
-
-fn y4m(a: &Args, file: &Path) -> Result<(), String> {
-    let mut o = Offline::new(a, file)?;
-    let (w, h) = (o.size.0 as usize, o.size.1 as usize);
-    let mut out = BufWriter::new(std::io::stdout().lock());
-    let fps = (o.clip.mlv.fps * 1000.0).round() as u32;
-    let io = |e: std::io::Error| e.to_string();
-    writeln!(out, "YUV4MPEG2 W{w} H{h} F{fps}:1000 Ip A1:1 C420mpeg2").map_err(io)?;
-    let mut last = None;
-    for slot in 0..o.clip.mlv.duration_slots() {
-        let i = o.clip.mlv.frame_at_slot(slot);
-        if last.as_ref().is_none_or(|(n, _)| *n != i) {
-            match o.render(i) {
-                Ok(img) => last = Some((i, yuv420(&img, w, h))),
-                Err(e) => eprintln!("{e}"), // repeat the previous picture
-            }
-        }
-        if let Some((_, yuv)) = &last {
-            let r = out.write_all(b"FRAME\n").and_then(|_| out.write_all(yuv));
-            match r {
-                // The player on the other end was closed.
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
-                r => r.map_err(io)?,
-            }
-        }
-    }
-    out.flush().map_err(io)
-}
-
-/// Limited range. The stream can't name its matrix, so use the one players
-/// assume for the size: BT.709 for HD and BT.601 for anything smaller.
-fn yuv420(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut o = Vec::with_capacity(w * h * 3 / 2);
-    let [ky, kb, kr] = if h > 576 {
-        [[0.18259, 0.61423, 0.06201], [-0.10064, -0.33857, 0.43922], [0.43922, -0.39894, -0.04027]]
-    } else {
-        [[0.25679, 0.50413, 0.09791], [-0.14822, -0.29099, 0.43922], [0.43922, -0.36779, -0.07143]]
-    };
-    let px = |x: usize, y: usize| {
-        let p = &rgba[(y * w + x) * 4..];
-        [p[0] as f32, p[1] as f32, p[2] as f32]
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let [r, g, b] = px(x, y);
-            o.push((16.5 + ky[0] * r + ky[1] * g + ky[2] * b) as u8);
-        }
-    }
-    for k in [kb, kr] {
-        for y in (0..h).step_by(2) {
-            for x in (0..w).step_by(2) {
-                // Sited between the rows, on the left column.
-                let (a, b) = (px(x, y), px(x, y + 1));
-                let v: f32 = (0..3).map(|c| k[c] * (a[c] + b[c]) * 0.5).sum();
-                o.push((128.5 + v) as u8);
-            }
-        }
-    }
-    o
 }
 
 fn bench(a: &Args, file: &Path) -> Result<(), String> {
