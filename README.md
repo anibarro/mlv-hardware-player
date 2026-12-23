@@ -80,6 +80,8 @@ or MLVApp, named like `80000331_1808x1190.fpm`, beside the clip or the program.
 
 ## Keys
 
+The controls hide while a clip plays. Move the mouse to bring them back.
+
 | Key | Action |
 | --- | --- |
 | Space, K | play or pause |
@@ -131,10 +133,12 @@ device, and a software one such as Mesa's llvmpipe will do. They write their own
 clips; `mlv-synth` makes such clips by hand.
 
 `tools/` holds the scripts that made the focus pixel maps and the camera table
-from an MLVApp checkout.
+from an MLVApp checkout, and the fonts.
 
 ## Licence and credits
 
 GPL 3.0 or later. The focus pixel maps, the camera colour matrices and parts of
 the repair methods come from [MLVApp](https://github.com/ilia3101/MLV-App) and
 the Magic Lantern community. RCD demosaicing is by Luis Sanz Rodríguez.
+The interface uses the fonts [Inter](https://rsms.me/inter/) (SIL Open Font
+License) and [Phosphor](https://phosphoricons.com) (MIT).
