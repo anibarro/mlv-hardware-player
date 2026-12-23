@@ -1,9 +1,12 @@
 name: build
 
+# Only by hand, for the systems that a change needs.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      system:
+        type: choice
+        options: [macos-universal, windows-x64, linux-x64, all]
 
 permissions:
   contents: read
@@ -13,31 +16,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Several software DirectX 12 devices at once crash the driver.
-          - { os: windows-latest, name: windows-x64, target: x86_64-pc-windows-msvc, exe: .exe, test_args: --test-threads=1 --nocapture }
-          - { os: macos-latest, name: macos-universal, target: aarch64-apple-darwin, second: x86_64-apple-darwin }
-          - { os: ubuntu-22.04, name: linux-x64, target: x86_64-unknown-linux-gnu }
-    runs-on: ${{ matrix.os }}
+        name: ${{ fromJSON(inputs.system == 'all' && '["windows-x64", "macos-universal", "linux-x64"]' || format('["{0}"]', inputs.system)) }}
+    # Macs with Apple processors are often not available.
+    runs-on: ${{ matrix.name == 'windows-x64' && 'windows-latest' || matrix.name == 'macos-universal' && 'macos-26-intel' || 'ubuntu-22.04' }}
     env:
+      TARGET: ${{ matrix.name == 'windows-x64' && 'x86_64-pc-windows-msvc' || matrix.name == 'macos-universal' && 'x86_64-apple-darwin' || 'x86_64-unknown-linux-gnu' }}
+      SECOND: aarch64-apple-darwin
+      # Several software DirectX 12 devices at once crash the driver.
+      TEST_ARGS: ${{ matrix.name == 'windows-x64' && '--test-threads=1 --nocapture' || '' }}
       # No C runtime to install on Windows.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev mesa-vulkan-drivers
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - run: cargo test --release --locked --target ${{ matrix.target }} -- ${{ matrix.test_args }}
+      - run: rustup toolchain install stable --profile minimal --target ${{ env.TARGET }} && rustup default stable
+      - run: cargo build --release --locked --target ${{ env.TARGET }}
+      - run: cargo test --release --locked --target ${{ env.TARGET }} -- ${{ env.TEST_ARGS }}
       - if: runner.os == 'Windows'
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p mlv-explorer
-          cargo test --release --locked --target ${{ matrix.target }} -p mlv-explorer
-          cargo build --release --locked --target ${{ matrix.target }} -p mlv-setup
+          cargo build --release --locked --target ${{ env.TARGET }} -p mlv-explorer
+          cargo test --release --locked --target ${{ env.TARGET }} -p mlv-explorer
+          cargo build --release --locked --target ${{ env.TARGET }} -p mlv-setup
       - name: Clip details in the Windows shell
         if: runner.os == 'Windows'
         run: |
-          $bin = "$PWD\target\${{ matrix.target }}\release"
+          $bin = "$PWD\target\${{ env.TARGET }}\release"
           & "$bin\mlv-synth.exe" "$env:TEMP\details.MLV" | Out-Default
           $read = "(New-Object -ComObject Shell.Application).Namespace(`$env:TEMP).ParseName('details.MLV').ExtendedProperty('System.Photo.LensModel')"
           foreach ($step in @('--add-details', 'EF-M22mm f/2 STM'), @('--remove-details', '')) {
@@ -47,22 +51,22 @@ jobs:
             if ($p.ExitCode -ne 0 -or $lens -ne $step[1]) { exit 1 }
           }
       # One Mac program for both Apple and Intel processors.
-      - if: matrix.second
+      - if: runner.os == 'macOS'
         run: |
-          rustup target add ${{ matrix.second }}
-          cargo test --release --locked --target ${{ matrix.target }} -p mlv-finder
-          cargo build --release --locked --target ${{ matrix.second }}
+          rustup target add ${{ env.SECOND }}
+          cargo test --release --locked --target ${{ env.TARGET }} -p mlv-finder
+          cargo build --release --locked --target ${{ env.SECOND }}
           # Not together with the player, or it would get the player's features.
-          for target in ${{ matrix.target }} ${{ matrix.second }}; do
+          for target in ${{ env.TARGET }} ${{ env.SECOND }}; do
             cargo build --release --locked --target $target -p mlv-finder
           done
           mkdir both
           for file in mlv-player mlv-synth libmlv_finder.a; do
-            lipo -create -output both/$file target/{${{ matrix.target }},${{ matrix.second }}}/release/$file
+            lipo -create -output both/$file target/{${{ env.TARGET }},${{ env.SECOND }}}/release/$file
           done
           mac/make-app.sh both/mlv-player both/libmlv_finder.a app
       - name: Clip details in Spotlight
-        if: matrix.second
+        if: runner.os == 'macOS'
         run: |
           ditto "app/MLV Player.app" "/Applications/MLV Player.app"
           both/mlv-synth details.MLV frames=12
@@ -79,9 +83,9 @@ jobs:
           cat details.txt
           exit 1
       - name: Clips opened from Finder
-        if: matrix.second
+        if: runner.os == 'macOS'
         run: |
-          bin=target/${{ matrix.target }}/release
+          bin=target/${{ env.TARGET }}/release
           mkdir shots
           $bin/mlv-synth shots/first.MLV frames=240
           $bin/mlv-synth shots/second.MLV frames=240 size=1280x720 camera=80000285 focus=0
@@ -99,7 +103,7 @@ jobs:
           screencapture -x shots/finder.png
           rm shots/*.MLV
       - uses: actions/upload-artifact@v7
-        if: matrix.second
+        if: runner.os == 'macOS'
         with:
           name: mac-screenshots
           path: shots
@@ -110,8 +114,8 @@ jobs:
           cp README.md LICENSE dist/
           case "$RUNNER_OS" in
             macOS) ditto -c -k --keepParent "app/MLV Player.app" "dist/MLV Player for Mac.zip" ;;
-            Windows) cp target/${{ matrix.target }}/release/mlv-player{,-setup}.exe dist/ ;;
-            *) cp target/${{ matrix.target }}/release/mlv-player dist/ ;;
+            Windows) cp target/${{ env.TARGET }}/release/mlv-player{,-setup}.exe dist/ ;;
+            *) cp target/${{ env.TARGET }}/release/mlv-player dist/ ;;
           esac
       - uses: actions/upload-artifact@v7
         with:
