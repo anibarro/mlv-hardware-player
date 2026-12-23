@@ -57,9 +57,10 @@ pub fn opened(ctx: &egui::Context) -> Option<PathBuf> {
     opened.0.take()
 }
 
-/// Spotlight only reads new clips when it gets a new add-on. Asks it once for
-/// each version of the player, and each place it is moved to, to read the others.
-pub fn index_clips() {
+/// Makes macOS use the add-ons for Finder, once for each version of the player and
+/// each place it is moved to. The thumbnail service only looks for add-ons when it
+/// starts, and Spotlight only reads new clips when it gets one.
+pub fn start_addons() {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(addon) = exe.ancestors().nth(2).map(|c| c.join("Library/Spotlight/MLV.mdimporter")) else { return };
     // Opened straight from the download, macOS runs a copy that is soon gone.
@@ -73,6 +74,9 @@ pub fn index_clips() {
         return;
     }
     std::thread::spawn(move || {
+        // Once macOS has registered the add-ons. The service starts again by itself.
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = Command::new("/usr/bin/pkill").args(["-f", "com.apple.quicklook.ThumbnailsAgent"]).status();
         let r = import("-r", addon.as_os_str()).and_then(|_| import_older_clips());
         match r {
             // SAFETY: the value is a string, which settings can hold.

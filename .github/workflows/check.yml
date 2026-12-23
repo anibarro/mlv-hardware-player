@@ -1,6 +1,6 @@
 name: mac
 on: push
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 jobs:
   half:
     strategy: { matrix: { target: [x86_64-apple-darwin, aarch64-apple-darwin] } }
@@ -20,7 +20,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --release --locked
       - run: cargo test --release --locked -p mlv-finder
-  app:
+  app0:
     needs: half
     runs-on: macos-26-intel
     steps:
@@ -33,6 +33,8 @@ jobs:
           chmod +x both/*
           mac/make-app.sh both/mlv-player both/libmlv_finder.a app
           lipo -info both/mlv-player
+      - uses: actions/upload-artifact@v7
+        with: { name: app-and-tools, path: both }
       - name: Collect
         shell: bash
         run: |
@@ -47,6 +49,14 @@ jobs:
         with:
           name: mlv-player-macos-universal
           path: dist
+  checks:
+    needs: app0
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with: { path: both, name: app-and-tools }
+      - run: chmod +x both/* && mac/make-app.sh both/mlv-player both/libmlv_finder.a app
       - name: Older clips
         continue-on-error: true
         run: |
@@ -96,3 +106,59 @@ jobs:
         with:
           name: mac-screenshots
           path: shots
+  finder:
+    needs: app0
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/download-artifact@v7
+        with: { path: new, name: mlv-player-macos-universal }
+      - uses: actions/download-artifact@v7
+        with: { path: old, name: mlv-player-macos-universal, run-id: 51320433872, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@v7
+        with: { path: tools, pattern: "half-*", merge-multiple: false }
+      - name: thumbnails
+        timeout-minutes: 12
+        run: |
+          set +e
+          cat > thumb.m <<'M'
+          // thumb FILE OUT.png SCALE
+          #import <AppKit/AppKit.h>
+          #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
+          int main(int argc, char **argv) { @autoreleasepool {
+          	QLThumbnailGenerationRequest *r = [[QLThumbnailGenerationRequest alloc] initWithFileAtURL:[NSURL fileURLWithPath:@(argv[1])]
+          		size:CGSizeMake(256, 256) scale:atof(argv[3]) representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
+          	[QLThumbnailGenerator.sharedGenerator generateBestRepresentationForRequest:r completionHandler:^(QLThumbnailRepresentation *t, NSError *e) {
+          		if (!t) { printf("no thumbnail: %s\n", e.description.UTF8String); exit(1); }
+          		CGImageRef i = t.CGImage; size_t w = CGImageGetWidth(i), h = CGImageGetHeight(i);
+          		NSBitmapImageRep *b = [[NSBitmapImageRep alloc] initWithCGImage:i];
+          		[[b representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[2]) atomically:YES];
+          		printf("%zux%zu", w, h);
+          		for (int y = 1; y < 8; y += 2) for (int x = 1; x < 8; x += 2) { NSColor *c = [[b colorAtX:w*x/8 y:h*y/8] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+          			printf(" %02x%02x%02x", (int)(c.redComponent*255), (int)(c.greenComponent*255), (int)(c.blueComponent*255)); }
+          		printf("\n"); exit(0);
+          	}];
+          	dispatch_main();
+          } }
+          M
+          clang -fobjc-arc thumb.m -framework AppKit -framework QuickLookThumbnailing -o /tmp/thumb
+          for t in 'print "+ @ARGV[1..$#ARGV]\n"; alarm shift; exec @ARGV'; do printf '#!/bin/sh\nexec perl -e '"'"'$|=1; %s'"'"' "$@"\n' "$t" > /tmp/t; done; chmod +x /tmp/t
+          sw_vers -productVersion; A="/Applications/MLV Player.app"
+          S=tools/half-$(uname -m | sed 's/arm64/aarch64/')-apple-darwin/mlv-synth; chmod +x $S
+          mkdir ~/Test; $S ~/Test/first.MLV frames=100; $S ~/Test/second.MLV frames=60 size=1280x720 camera=80000285
+          agent() { ps -axo lstart,pid,comm | grep "[T]humbnailsAgent"; }
+          look() { /tmp/t 20 osascript -e 'tell application "Finder"' -e activate -e 'close every window' -e "set w to make new Finder window to (POSIX file \"$HOME/Test\" as alias)" -e 'set bounds of w to {0, 30, 1010, 600}' -e 'set current view of w to icon view' -e 'end tell' >/dev/null; sleep 10; /tmp/t 10 screencapture -x /tmp/$1.png; }
+          thumbs() { for s in 1 2; do /tmp/t 30 /tmp/thumb ~/Test/first.MLV /tmp/$1$s.png $s; done; }
+          Q="kMDItemFSName == '*.mlv'c && kMDItemPixelWidth != '*'"
+          echo "== nothing installed"; look none; agent
+          ditto -x -k "old/MLV Player for Mac.zip" /Applications; /tmp/t 20 open -a "$A"; sleep 20
+          echo "== 0.5.0"; look old; agent; pkill -f com.apple.quicklook.ThumbnailsAgent; sleep 4
+          echo "== 0.5.0, service restarted"; agent; look oldrestarted; agent; thumbs oldt
+          pkill -x mlv-player; rm -rf "$A"; sleep 2; ditto -x -k "new/MLV Player for Mac.zip" /Applications; /tmp/t 20 open -a "$A" --stderr /tmp/err.txt; sleep 15
+          echo "== 0.5.1"; agent; look new; agent; thumbs newt
+          cp ~/Test/first.MLV ~/Test/fresh.MLV; sleep 1; echo "== fresh file"; /tmp/t 30 /tmp/thumb ~/Test/fresh.MLV /tmp/fresh2.png 2
+          for i in $(seq 20); do date; echo "missing:"; mdfind "$Q"; defaults read io.github.anibarro.mlv-player ClipsIndexedBy 2>/dev/null && break; sleep 15; done
+          for f in first second fresh; do mdls -name kMDItemContentType -name kMDItemLensModel ~/Test/$f.MLV; done; grep -v underrun /tmp/err.txt
+          exit 0
+      - name: pictures
+        run: |
+          for f in none old oldrestarted new oldt1 oldt2 newt1 newt2 fresh2; do [ -f /tmp/$f.png ] || continue; sips -Z 900 -s format jpeg -s formatOptions 40 /tmp/$f.png --out /tmp/$f.jpg >/dev/null; echo "BEGIN $f"; base64 -b 120 -i /tmp/$f.jpg; echo "END $f"; done
