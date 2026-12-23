@@ -40,7 +40,8 @@ static CGImageRef createPicture(NSURL *url, CGFloat max) {
 	CGFloat fit = MIN(room.width / w, room.height / h);
 	CGSize size = CGSizeMake(w * fit, h * fit);
 	handler([QLThumbnailReply replyWithContextSize:size drawingBlock:^BOOL(CGContextRef context) {
-		CGContextDrawImage(context, CGRectMake(0, 0, size.width, size.height), (__bridge CGImageRef)image);
+		// Not `size`: on Retina screens the context has pixels, not points.
+		CGContextDrawImage(context, CGContextGetClipBoundingBox(context), (__bridge CGImageRef)image);
 		return YES;
 	}], nil);
 }
