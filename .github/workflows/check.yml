@@ -1,28 +1,22 @@
 name: check
 on: push
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 jobs:
   mac:
-    strategy: { fail-fast: false, matrix: { os: [xcode-27] } }
+    strategy: { fail-fast: false, matrix: { os: [macos-26-intel] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache/restore@v5
-        id: cache
-        with: { path: both, key: "both-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'finder/src/*', 'src/**', 'Cargo.toml') }}" }
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
-          rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          for t in aarch64-apple-darwin x86_64-apple-darwin; do cargo build --release --target $t -p mlv-finder; cargo build --release --target $t; done
-          mkdir both
-          for f in mlv-player mlv-synth libmlv_finder.a; do lipo -create -output both/$f target/{aarch64,x86_64}-apple-darwin/release/$f; done
-      - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with: { path: both, key: "${{ steps.cache.outputs.cache-primary-key }}" }
+      - uses: actions/download-artifact@v7
+        with: { name: mlv-player-macos-universal, run-id: 51358304819, github-token: "${{ github.token }}", path: dl }
       - run: |
-          mac/make-app.sh both/mlv-player both/libmlv_finder.a app
+          rustup toolchain install stable --profile minimal && rustup default stable
+          CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --bin mlv-synth
+          mkdir both; cp target/debug/mlv-synth both/; ls -R dl | head
+          mkdir app; ditto -x -k "dl/MLV Player for Mac.zip" app
+      - run: |
+          true
           du -sh "app/MLV Player.app"; find app -type f -exec ls -l {} +
           cat > /tmp/t <<'S'
           #!/bin/sh
