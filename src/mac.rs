@@ -74,9 +74,9 @@ pub fn start_addons() {
         return;
     }
     std::thread::spawn(move || {
-        // Once macOS has registered the add-ons. The service starts again by itself.
+        // Once macOS has registered the add-ons.
         std::thread::sleep(Duration::from_secs(5));
-        let _ = Command::new("/usr/bin/pkill").args(["-f", "com.apple.quicklook.ThumbnailsAgent"]).status();
+        renew_thumbnails();
         let r = import("-r", addon.as_os_str()).and_then(|_| import_older_clips());
         match r {
             // SAFETY: the value is a string, which settings can hold.
@@ -87,6 +87,16 @@ pub fn start_addons() {
             Err(e) => log::warn!("the details of older clips won't show in Finder: {e}"),
         }
     });
+}
+
+/// The service, an add-on of the last version that still runs and the pictures it
+/// made would all stay. macOS starts both again when it needs them, and the
+/// service ignores a polite request to stop.
+fn renew_thumbnails() {
+    for name in ["com.apple.quicklook.ThumbnailsAgent", "PlugIns/Thumbnail.appex/Contents/MacOS/thumbnail"] {
+        let _ = Command::new("/usr/bin/pkill").args(["-9", "-f", name]).status();
+    }
+    let _ = Command::new("/usr/bin/qlmanage").args(["-r", "cache"]).output();
 }
 
 /// macOS 27 accepts the request for all clips but does nothing, so this asks for

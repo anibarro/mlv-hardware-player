@@ -82,6 +82,18 @@ jobs:
           done
           cat details.txt
           exit 1
+      - name: Thumbnails on a Retina screen
+        if: runner.os == 'macOS'
+        run: |
+          clang -fobjc-arc -Wall mac/thumbnail/test.m -framework AppKit -framework QuickLookThumbnailing -o thumbnail-test
+          open -a "/Applications/MLV Player.app"
+          sleep 15
+          pkill -x mlv-player
+          for try in {1..5}; do
+            perl -e 'alarm 30; exec @ARGV' ./thumbnail-test "$PWD/details.MLV" && exit
+            sleep 5
+          done
+          exit 1
       - name: Clips opened from Finder
         if: runner.os == 'macOS'
         run: |
