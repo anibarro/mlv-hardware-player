@@ -88,15 +88,15 @@ pub fn index_clips() {
 /// macOS 27 accepts the request for all clips but does nothing, so this asks for
 /// each one that has no details yet.
 fn import_older_clips() -> io::Result<()> {
-    let (mut first, mut last) = (None, 0);
+    let (mut most, mut last) = (0, 0);
     // macOS may need minutes to notice a new add-on, and until then reads the
-    // clips without it.
-    for _ in 0..15 {
+    // clips without it, or doesn't list them.
+    for round in 0..15 {
         std::thread::sleep(Duration::from_secs(20));
         let clips = clips_without_details()?;
-        let first = *first.get_or_insert(clips.len());
+        most = most.max(clips.len());
         // Those that stay behind when others got theirs are damaged.
-        if clips.is_empty() || clips.len() < first && clips.len() == last {
+        if round >= 6 && (clips.is_empty() || clips.len() < most && clips.len() == last) {
             return Ok(());
         }
         last = clips.len();

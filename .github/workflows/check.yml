@@ -36,7 +36,7 @@ jobs:
           sw_vers; csrutil status
           ditto -c -k --keepParent "app/MLV Player.app" p.zip; ditto -x -k p.zip /Applications; rm -rf app
       - name: older clips
-        timeout-minutes: 9
+        timeout-minutes: 11
         run: |
           set +e
           A="/Applications/MLV Player.app"; export A
@@ -54,21 +54,23 @@ jobs:
           /tmp/t 50 log show --last 25s --info --style compact --predicate 'process CONTAINS "ThumbnailsAgent"' 2>/dev/null | grep -i "mlv-player\|AudiovisualExt\|Error\|remap\|quarantin" | cut -c1-420 | head -14
           S
           chmod +x /tmp/shot; /tmp/shot before ~/Test
-          # The new one, marked as downloaded and approved.
-          rm -rf "$A"; ditto /tmp/new.app "$A"
+          look() { mkdir ~/L$1; cp ~/Test/first.MLV ~/L$1/$1.MLV; /tmp/shot $1 ~/L$1; ps -axo lstart,pid,comm | grep ThumbnailsAgent; }
+          Q="kMDItemFSName == '*.mlv'c && kMDItemPixelWidth != '*'"
+          rm -rf "$A"; ditto /tmp/new.app "$A"; /tmp/t 20 open -a "$A" --stderr /tmp/err.txt; date; sleep 25
+          look plain
+          echo "== reset"; /tmp/t 20 qlmanage -r; sleep 3; look reset
+          echo "== kill"; killall com.apple.quicklook.ThumbnailsAgent; sleep 3; look killed
+          date; mdfind "$Q"; mdls -name kMDItemLensModel ~/Test/first.MLV
+          # Marked as downloaded and approved.
+          pkill -x mlv-player; rm -rf "$A"; sleep 3; ditto /tmp/new.app "$A"
           find "$A" -exec xattr -w com.apple.quarantine "00c1;$(printf %x $(date +%s));Safari;$(uuidgen)" {} \;
           xattr -w com.apple.quarantine "01c1;$(printf %x $(date +%s));Safari;$(uuidgen)" "$A"
-          /tmp/t 20 open -a "$A" --stderr /tmp/err.txt
-          for i in $(seq 40); do mdls -name kMDItemLensModel ~/Test/first.MLV | grep -q EF-M && break; sleep 4; done; date; mdls -name kMDItemContentType -name kMDItemLensModel ~/Test/first.MLV; sleep 22; pkill -x mlv-player; grep -v underrun /tmp/err.txt; defaults read io.github.anibarro.mlv-player ClipsIndexedBy
-          /tmp/shot after ~/Test
-          mkdir ~/Fresh; cp ~/Test/first.MLV ~/Fresh/fresh.MLV; /tmp/shot fresh ~/Fresh
-          spctl --status; sw_vers -productVersion; csrutil status
-          echo "== offered"; pluginkit -m -p com.apple.quicklook.thumbnail; echo "== all"; pluginkit -mAvvv -p com.apple.quicklook.thumbnail | head -40
-          LS=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-          echo "== record"; $LS -dump | grep -A60 "MLV Thumbnails" | cut -c1-300 | head -90
-          echo "== discovery"; /tmp/t 60 log show --last 4m --info --debug --style compact --predicate 'process CONTAINS "ThumbnailsAgent" AND (subsystem CONTAINS "extensionkit" OR subsystem CONTAINS "PlugInKit")' | grep -i "discover" | cut -c1-1500 | tail -8
-          for how in ignore default use; do pluginkit -e $how -i io.github.anibarro.mlv-player.thumbnail; sleep 2; echo "== $how"; pluginkit -m -p com.apple.quicklook.thumbnail; mkdir ~/F$how; cp ~/Test/first.MLV ~/F$how/$how.MLV; /tmp/shot $how ~/F$how; done
+          /tmp/t 20 open -a "$A" --stderr /tmp/err.txt; sleep 25
+          look marked
+          killall com.apple.quicklook.ThumbnailsAgent; sleep 3; look markedkilled
+          for i in $(seq 12); do date; echo missing; mdfind "$Q"; defaults read io.github.anibarro.mlv-player ClipsIndexedBy && break; sleep 15; done
+          mdls -name kMDItemLensModel ~/Test/first.MLV; grep -v underrun /tmp/err.txt
       - name: pictures
         timeout-minutes: 2
         run: |
-          for f in before after fresh ignore default use; do [ -f /tmp/$f.png ] || continue; sips -Z 1000 -s format jpeg -s formatOptions 40 /tmp/$f.png --out /tmp/$f.jpg >/dev/null; echo "BEGIN $f"; base64 -b 120 -i /tmp/$f.jpg; echo "END $f"; done
+          for f in before plain reset killed marked markedkilled; do [ -f /tmp/$f.png ] || continue; sips -Z 1000 -s format jpeg -s formatOptions 40 /tmp/$f.png --out /tmp/$f.jpg >/dev/null; echo "BEGIN $f"; base64 -b 120 -i /tmp/$f.jpg; echo "END $f"; done
