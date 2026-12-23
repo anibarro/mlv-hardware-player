@@ -52,7 +52,7 @@ fn parse() -> Result<Args, String> {
             v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
         }
         match name.as_str() {
-            "--info" | "--bench" | "--uninstall" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--info" | "--bench" | "--uninstall" | "--remove-details" | "--help" | "-h" | "--version" => a.command = Some(name),
             "--snapshot" | "--thumbnail" => {
                 a.out = Some(value()?.into());
                 a.command = Some(name);
@@ -101,6 +101,9 @@ fn main() {
             Ok(())
         }
         Some("--uninstall") => uninstall(a.quiet),
+        // Part of uninstalling, started as administrator.
+        #[cfg(windows)]
+        Some(mlvplay::install::REMOVE_DETAILS) => mlvplay::install::remove_details(),
         Some(c) => {
             let file = a.file.as_deref().ok_or("no clip given")?;
             match c {
@@ -223,7 +226,20 @@ fn uninstall(quiet: bool) -> Result<(), String> {
             return Ok(());
         }
     }
-    let r = mlvplay::install::uninstall();
+    use mlvplay::install;
+    // Quietly there is nobody to ask for an administrator, so that part stays.
+    if !quiet && install::has_details() {
+        if let Err(e) = install::as_administrator(install::REMOVE_DETAILS) {
+            let text = format!(
+                "The clip details in File Explorer's right pane could not be removed: {e}.\n\n\
+                 Remove the player anyway? To remove the details later, install it again."
+            );
+            if ask(&text).set_buttons(MessageButtons::YesNo).show() != MessageDialogResult::Yes {
+                return Ok(());
+            }
+        }
+    }
+    let r = install::uninstall();
     if !quiet {
         ask(&r.clone().map_or_else(|e| format!("That didn't work: {e}"), |_| "MLV Player was removed.".into())).show();
     }

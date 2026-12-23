@@ -1,4 +1,4 @@
-//! Packs the player and its thumbnail add-on, which have to be built before,
+//! Packs the player and its File Explorer add-on, which have to be built before,
 //! into the setup program.
 
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ fn main() {
     }
     // target/<triple>/release/build/<package>/out
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for (name, key) in [("mlv-player.exe", "PLAYER"), ("mlv_explorer.dll", "THUMBNAILS")] {
+    for (name, key) in [("mlv-player.exe", "PLAYER"), ("mlv_explorer.dll", "EXPLORER")] {
         let file = out.ancestors().map(|d| d.join(name)).find(|p| p.is_file());
         let file = file.unwrap_or_else(|| panic!("build {name} first, see README.md"));
         println!("cargo:rerun-if-changed={}", file.display());

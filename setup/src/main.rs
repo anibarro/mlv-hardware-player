@@ -1,5 +1,5 @@
-//! Setup program: one window with one choice, then copies the player into the
-//! user's programs folder.
+//! Setup program: two windows with one choice each, then copies the player into
+//! the user's programs folder.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
@@ -25,7 +25,7 @@ mod windows_setup {
     use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
     static PLAYER: &[u8] = include_bytes!(env!("PLAYER"));
-    static THUMBNAILS: &[u8] = include_bytes!(env!("THUMBNAILS"));
+    static EXPLORER: &[u8] = include_bytes!(env!("EXPLORER"));
 
     const YES: i32 = 100;
 
@@ -84,8 +84,13 @@ mod windows_setup {
         // For scripts: --quiet [--no-association]
         let args: Vec<String> = std::env::args().skip(1).collect();
         let has = |a: &str| args.iter().any(|v| v == a);
+        // The part that runs as administrator.
+        if has(install::ADD_DETAILS) || has(install::REMOVE_DETAILS) {
+            let r = if has(install::ADD_DETAILS) { install::add_details(EXPLORER) } else { install::remove_details() };
+            std::process::exit(r.is_err() as i32);
+        }
         if has("--quiet") {
-            let r = install::install(PLAYER, THUMBNAILS, !has("--no-association"));
+            let r = install::install(PLAYER, EXPLORER, !has("--no-association"));
             std::process::exit(r.is_err() as i32);
         }
         if let Err(text) = run() {
@@ -113,7 +118,27 @@ mod windows_setup {
         if !go {
             return Ok(());
         }
-        let exe = install::install(PLAYER, THUMBNAILS, open_clips)?;
+        let had_details = install::has_details();
+        let (go, details) = show(&Page {
+            title: "Clip details in File Explorer",
+            text: "The right pane of File Explorer can show the length, size, frame rate, camera, lens and exposure \
+                   of a selected clip.\n\nWindows only lets an administrator turn this on, so it will ask you for \
+                   permission. Leave the box empty to do without. The player works the same either way.",
+            choice: Some(("Show clip details in the right pane (asks for administrator)", had_details)),
+            button: Some("Continue"),
+            failed: false,
+        })
+        .map_err(|e| e.to_string())?;
+        if !go {
+            return Ok(());
+        }
+        let exe = install::install(PLAYER, EXPLORER, open_clips)?;
+        let change = match (details, had_details) {
+            (true, _) if !install::details_current(EXPLORER) => Some(install::ADD_DETAILS),
+            (false, true) => Some(install::REMOVE_DETAILS),
+            _ => None,
+        };
+        let problem = change.and_then(|c| install::as_administrator(c).err());
         let text = if !open_clips {
             "You find it in the Start menu. To open a clip with it, right-click the clip and choose Open with."
         } else if install::overruled() {
@@ -123,7 +148,11 @@ mod windows_setup {
             "Double-click an .MLV file to play it. If Windows asks which program to use, pick MLV Player and then \
              Always."
         };
-        let done = Page { title: "MLV Player is installed", text, choice: None, button: Some("Open MLV Player"), failed: false };
+        let text = match problem {
+            Some(e) => format!("{text}\n\nThe clip details in File Explorer were not changed: {e}."),
+            None => text.to_string(),
+        };
+        let done = Page { title: "MLV Player is installed", text: &text, choice: None, button: Some("Open MLV Player"), failed: false };
         if show(&done).map_err(|e| e.to_string())?.0 {
             std::process::Command::new(exe).spawn().map_err(|e| e.to_string())?;
         }

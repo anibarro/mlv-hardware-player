@@ -27,10 +27,16 @@ setup file can be deleted afterwards. It adds:
 - an entry in the Start menu, and one under Settings > Apps to remove it again;
 - thumbnails of `.MLV` clips in File Explorer;
 - if you leave the box ticked, `.MLV` files open in the player with a double
-  click. Run the setup again to change that.
+  click. Run the setup again to change that;
+- if you tick the box for it, the length, size, frame rate, camera, lens and
+  exposure of a selected clip in File Explorer's details pane and Properties
+  window. This is off at first. Windows only accepts it for the whole computer,
+  so this part asks for an administrator and puts one file in
+  `%ProgramFiles%\MLV Player`.
 
 `mlv-player-setup --quiet` installs without asking, and `--no-association`
-leaves `.MLV` files alone.
+leaves `.MLV` files alone. Neither it nor `mlv-player --uninstall --quiet`
+changes the clip details, which need an administrator.
 
 ## Fixes
 
@@ -90,7 +96,7 @@ cargo build --release
 cargo test --release
 ```
 
-The Windows setup program packs the player and the thumbnail add-on, so it is
+The Windows setup program packs the player and the File Explorer add-on, so it is
 built last:
 
 ```

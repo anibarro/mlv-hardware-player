@@ -1,9 +1,14 @@
 //! Puts the player into the user's own programs folder and tells Windows about
 //! it. Everything stays with the user, so no administrator is needed. The setup
 //! program installs, the player itself uninstalls.
+//!
+//! The one exception is optional: Windows looks up who reads the details of a
+//! file only in the part of the registry that belongs to the whole computer.
+//! That step runs in a second copy of the program, started as administrator.
 
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SUCCESS};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
 };
@@ -11,8 +16,12 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_NONE, REG_SZ, RRF_RT_REG_SZ,
     RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellLink};
-use windows::core::{HSTRING, Interface};
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    SHELLEXECUTEINFOW, ShellExecuteExW, ShellLink,
+};
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 const EXE: &str = "mlv-player.exe";
 const DLL: &str = "mlv_explorer.dll";
@@ -25,21 +34,43 @@ const PREVIOUS: &str = "PreviousType";
 /// What Windows calls "makes thumbnails".
 const THUMBNAILS: &str = r"ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}";
 
+/// Who reads details, for the whole computer.
+const READERS: &str = r"Software\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\.mlv";
+const DETAILS: &str = r"Software\Classes\SystemFileAssociations\.mlv";
+/// What Explorer lists. A star hides a property that the clip doesn't have.
+const PANE: &str = "prop:*System.Media.Duration;*System.Video.FrameWidth;*System.Video.FrameHeight;\
+    *System.Video.FrameRate;*System.Photo.CameraModel;*System.Photo.LensModel;*System.Photo.FocalLength;\
+    *System.Photo.FNumber;*System.Photo.ExposureTime;*System.Photo.ISOSpeed;*System.Media.DateEncoded;\
+    *System.Size;*System.DateModified";
+const PROPERTIES: &str = "prop:System.PropGroup.Video;System.Media.Duration;System.Video.FrameWidth;\
+    System.Video.FrameHeight;System.Video.FrameRate;System.Media.DateEncoded;System.PropGroup.Audio;\
+    System.Audio.ChannelCount;System.Audio.SampleRate;System.PropGroup.Camera;System.Photo.CameraModel;\
+    System.Photo.LensModel;System.Photo.FocalLength;System.Photo.FNumber;System.Photo.ExposureTime;\
+    System.Photo.ISOSpeed;System.PropGroup.FileSystem;System.ItemNameDisplay;System.ItemTypeText;\
+    System.ItemFolderPathDisplay;System.Size;System.DateCreated;System.DateModified";
+/// Options of the copy that runs as administrator.
+pub const ADD_DETAILS: &str = "--add-details";
+pub const REMOVE_DETAILS: &str = "--remove-details";
+
 type Result<T> = std::result::Result<T, String>;
 
 // ------------------------------------------------------------------ registry
 
-fn set_raw(key: &str, name: &str, kind: u32, data: &[u8]) -> Result<()> {
+fn set_raw(root: HKEY, key: &str, name: &str, kind: u32, data: &[u8]) -> Result<()> {
     let (k, n) = (HSTRING::from(key), HSTRING::from(name));
     let ptr = (!data.is_empty()).then_some(data.as_ptr().cast());
     // SAFETY: the pointer and length describe `data`.
-    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &k, &n, kind, ptr, data.len() as u32) };
+    let r = unsafe { RegSetKeyValueW(root, &k, &n, kind, ptr, data.len() as u32) };
     if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("registry {key}: {}", r.to_hresult().message())) }
 }
 
-fn set(key: &str, name: &str, value: &str) -> Result<()> {
+fn set_in(root: HKEY, key: &str, name: &str, value: &str) -> Result<()> {
     let data: Vec<u8> = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    set_raw(key, name, REG_SZ.0, &data)
+    set_raw(root, key, name, REG_SZ.0, &data)
+}
+
+fn set(key: &str, name: &str, value: &str) -> Result<()> {
+    set_in(HKEY_CURRENT_USER, key, name, value)
 }
 
 fn get(root: HKEY, key: &str, name: &str) -> Option<String> {
@@ -62,14 +93,14 @@ fn remove_value(key: &str, name: &str) {
     let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name)) };
 }
 
-fn class_id() -> String {
-    format!("{{{:?}}}", windows::core::GUID::from_u128(crate::EXPLORER_CLASS))
+fn class_id(class: u128) -> String {
+    format!("{{{:?}}}", windows::core::GUID::from_u128(class))
 }
 
 fn register(dir: &Path, open_clips: bool) -> Result<()> {
     let exe = dir.join(EXE).display().to_string();
     let open = format!("\"{exe}\" \"%1\"");
-    let class = class_id();
+    let class = class_id(crate::EXPLORER_CLASS);
     let c = |k: &str| format!(r"{CLASSES}\{k}");
 
     set(&c(TYPE), "", "Magic Lantern raw video")?;
@@ -87,7 +118,7 @@ fn register(dir: &Path, open_clips: bool) -> Result<()> {
     } else {
         give_back_clips();
     }
-    set_raw(&c(r".mlv\OpenWithProgids"), TYPE, REG_NONE.0, &[])?;
+    set_raw(HKEY_CURRENT_USER, &c(r".mlv\OpenWithProgids"), TYPE, REG_NONE.0, &[])?;
     set(&c(".mlv"), "PerceivedType", "video")?;
 
     set(&c(&format!(r"CLSID\{class}")), "", "MLV thumbnails")?;
@@ -110,7 +141,7 @@ fn register(dir: &Path, open_clips: bool) -> Result<()> {
     set(UNINSTALL, "UninstallString", &format!("\"{exe}\" --uninstall"))?;
     set(UNINSTALL, "QuietUninstallString", &format!("\"{exe}\" --uninstall --quiet"))?;
     for v in ["NoModify", "NoRepair"] {
-        set_raw(UNINSTALL, v, REG_DWORD.0, &1u32.to_le_bytes())?;
+        set_raw(HKEY_CURRENT_USER, UNINSTALL, v, REG_DWORD.0, &1u32.to_le_bytes())?;
     }
     Ok(())
 }
@@ -134,7 +165,7 @@ fn unregister() {
     remove_value(&c(r".mlv\OpenWithProgids"), TYPE);
     remove_value(r"Software\RegisteredApplications", "MLV Player");
     let thumbnails = format!(r"SystemFileAssociations\.mlv\{THUMBNAILS}");
-    let class = format!(r"CLSID\{}", class_id());
+    let class = format!(r"CLSID\{}", class_id(crate::EXPLORER_CLASS));
     for k in [TYPE, &format!(r"Applications\{EXE}"), &class, &thumbnails] {
         remove_key(&c(k));
     }
@@ -250,6 +281,111 @@ pub fn overruled() -> bool {
         .iter()
         .filter_map(|k| get(HKEY_CURRENT_USER, &format!(r"{key}\{k}"), "ProgId"))
         .any(|p| p != TYPE && !p.eq_ignore_ascii_case(&format!(r"Applications\{EXE}")))
+}
+
+/// Where the add-on goes when it reads details. Explorer runs it for everyone
+/// on the computer, so only an administrator may change the file.
+fn details_dll() -> Result<PathBuf> {
+    Ok(folder("ProgramW6432").or_else(|_| folder("ProgramFiles"))?.join("MLV Player").join(DLL))
+}
+
+fn details_reader() -> Option<String> {
+    get(HKEY_LOCAL_MACHINE, READERS, "")
+}
+
+/// Whether Explorer shows clip details.
+pub fn has_details() -> bool {
+    details_reader().is_some_and(|c| c.eq_ignore_ascii_case(&class_id(crate::DETAILS_CLASS)))
+}
+
+/// Whether the installed add-on is this one.
+pub fn details_current(addon: &[u8]) -> bool {
+    has_details() && details_dll().is_ok_and(|f| std::fs::read(f).is_ok_and(|d| d == addon))
+}
+
+/// Runs this program again as administrator, with one option. Windows asks the
+/// user first.
+pub fn as_administrator(option: &str) -> Result<()> {
+    let exe = HSTRING::from(std::env::current_exe().map_err(|e| e.to_string())?.as_path());
+    let option = HSTRING::from(option);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(option.as_ptr()),
+        ..Default::default()
+    };
+    let mut code = 1;
+    // SAFETY: the strings outlive the calls, and the handle is ours.
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|e| {
+            if e.code() == ERROR_CANCELLED.to_hresult() { "administrator access was not given".into() } else { e.message() }
+        })?;
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+    }
+    if code == 0 { Ok(()) } else { Err("Windows did not accept the change".into()) }
+}
+
+/// Needs an administrator.
+pub fn add_details(addon: &[u8]) -> Result<()> {
+    if details_reader().is_some() && !has_details() {
+        return Err("another program already reads the details of MLV files".into());
+    }
+    let dll = details_dll()?;
+    let dir = dll.parent().unwrap_or(&dll);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    sweep(dir);
+    replace(addon, &dll)?;
+    let class = class_id(crate::DETAILS_CLASS);
+    let set = |key: &str, name: &str, value: &str| set_in(HKEY_LOCAL_MACHINE, key, name, value);
+    set(&format!(r"{CLASSES}\CLSID\{class}"), "", "MLV clip details")?;
+    let server = format!(r"{CLASSES}\CLSID\{class}\InprocServer32");
+    set(&server, "", &dll.display().to_string())?;
+    set(&server, "ThreadingModel", "Apartment")?;
+    set(DETAILS, "PreviewDetails", PANE)?;
+    set(DETAILS, "FullDetails", PROPERTIES)?;
+    // Last, so that Windows never finds half of it.
+    set(READERS, "", &class)?;
+    refresh_explorer();
+    Ok(())
+}
+
+/// Needs an administrator.
+pub fn remove_details() -> Result<()> {
+    if !has_details() {
+        return Ok(());
+    }
+    // SAFETY: plain calls.
+    unsafe {
+        let r = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(READERS));
+        if r != ERROR_SUCCESS {
+            return Err(r.to_hresult().message());
+        }
+        let class = format!(r"{CLASSES}\CLSID\{}", class_id(crate::DETAILS_CLASS));
+        let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(class));
+        for v in ["PreviewDetails", "FullDetails"] {
+            let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(DETAILS), &HSTRING::from(v));
+        }
+    }
+    refresh_explorer();
+    let dll = details_dll()?;
+    let dir = dll.parent().unwrap_or(&dll);
+    sweep(dir);
+    if std::fs::remove_file(&dll).is_err() {
+        // Explorer still has it open. Under another name, so that installing
+        // again before the restart is safe.
+        let old = dll.with_extension(format!("old{}", std::process::id()));
+        if std::fs::rename(&dll, &old).is_ok() {
+            // SAFETY: plain call.
+            let _ = unsafe { MoveFileExW(&HSTRING::from(old.as_path()), None, MOVEFILE_DELAY_UNTIL_REBOOT) };
+        }
+    }
+    // Only when empty.
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
 }
 
 /// Installs or updates. Returns the path of the installed player.

@@ -3,7 +3,7 @@ name = "mlv-explorer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "MLV thumbnails in Windows File Explorer"
+description = "MLV thumbnails and clip details in Windows File Explorer"
 
 [lib]
 name = "mlv_explorer"
@@ -17,7 +17,11 @@ windows-core = "0.62"
 version = "0.62"
 features = [
     "Win32_Graphics_Gdi",
+    "Win32_Storage_EnhancedStorage",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Time",
+    "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
 ]
 

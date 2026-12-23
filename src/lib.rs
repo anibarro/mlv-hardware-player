@@ -25,3 +25,5 @@ pub mod thumbnail;
 
 /// COM class of the thumbnail maker in `explorer/`.
 pub const EXPLORER_CLASS: u128 = 0x6e1d3b52_8a0c_4f3e_9b57_2c4d61f0a9e7;
+/// COM class that reads clip details, from the same library.
+pub const DETAILS_CLASS: u128 = 0xb3f0c7a4_5d21_4e68_8c9a_71e2d84b6f35;

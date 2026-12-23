@@ -1,6 +1,9 @@
-//! Thumbnails for File Explorer: a COM server that Windows loads into a helper
-//! process of its own, never into Explorer itself.
+//! Thumbnails and clip details for File Explorer. Windows loads the thumbnail
+//! class into a helper process, but may load the details class into Explorer
+//! itself, so nothing here may panic on a COM call.
 #![cfg(windows)]
+
+mod details;
 
 use mlvplay::mlv::{Mlv, Source};
 use mlvplay::player::Clip;
@@ -28,6 +31,7 @@ use windows::core::{BOOL, Error, GUID, HRESULT, IUnknown, Interface, Ref, Result
 
 /// Also written to the registry by the setup program.
 const CLASS: GUID = GUID::from_u128(mlvplay::EXPLORER_CLASS);
+const DETAILS_CLASS: GUID = GUID::from_u128(mlvplay::DETAILS_CLASS);
 
 /// Objects alive, so that Windows knows when it can unload the library.
 static ALIVE: AtomicIsize = AtomicIsize::new(0);
@@ -37,6 +41,11 @@ impl Token {
     fn new() -> Token {
         ALIVE.fetch_add(1, Ordering::SeqCst);
         Token
+    }
+}
+impl Default for Token {
+    fn default() -> Token {
+        Token::new()
     }
 }
 impl Drop for Token {
@@ -94,19 +103,33 @@ fn serve(stream: &IStream, requests: Receiver<Request>) {
     }
 }
 
-fn picture(stream: &IStream, max: u32) -> std::result::Result<Thumbnail, String> {
-    let mut stat = STATSTG::default();
-    // SAFETY: `stat` is valid, and no name is allocated.
-    unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.map_err(|e| e.to_string())?;
+/// Opens the clip in a stream and hands it to `work`, on a thread of its own so
+/// that a panic ends there.
+fn with_clip<T: Send + 'static>(
+    stream: &IStream,
+    work: impl FnOnce(Mlv) -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
     let (tx, rx) = channel();
-    let source = Remote { size: stat.cbSize, requests: Mutex::new(tx) };
-    let worker = std::thread::spawn(move || {
-        let clip = Clip::from_mlv(Mlv::from_sources(PathBuf::from("clip.MLV"), vec![Box::new(source)])?)?;
-        thumbnail::render(&clip, thumbnail::best_frame(&clip), max)
-    });
+    let source = Remote { size: size(stream).map_err(|e| e.to_string())?, requests: Mutex::new(tx) };
+    let worker =
+        std::thread::spawn(move || work(Mlv::from_sources(PathBuf::from("clip.MLV"), vec![Box::new(source)])?));
     // Ends when the worker is done with the clip.
     serve(stream, rx);
     worker.join().map_err(|_| "the clip could not be read".to_string())?
+}
+
+fn size(stream: &IStream) -> Result<u64> {
+    let mut stat = STATSTG::default();
+    // SAFETY: `stat` is valid, and no name is allocated.
+    unsafe { stream.Stat(&mut stat, STATFLAG_NONAME)? };
+    Ok(stat.cbSize)
+}
+
+fn picture(stream: &IStream, max: u32) -> std::result::Result<Thumbnail, String> {
+    with_clip(stream, move |mlv| {
+        let clip = Clip::from_mlv(mlv)?;
+        thumbnail::render(&clip, thumbnail::best_frame(&clip), max)
+    })
 }
 
 fn bitmap(t: &Thumbnail) -> Result<HBITMAP> {
@@ -170,6 +193,7 @@ impl IThumbnailProvider_Impl for Provider_Impl {
 
 #[implement(IClassFactory)]
 struct Factory {
+    details: bool,
     _token: Token,
 }
 
@@ -183,7 +207,11 @@ impl IClassFactory_Impl for Factory_Impl {
         if !outer.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let p: IUnknown = Provider { stream: RefCell::new(None), _token: Token::new() }.into();
+        let p: IUnknown = if self.details {
+            details::Details::default().into()
+        } else {
+            Provider { stream: RefCell::new(None), _token: Token::new() }.into()
+        };
         // SAFETY: both pointers are valid.
         unsafe { p.query(iid, out).ok() }
     }
@@ -204,10 +232,10 @@ pub unsafe extern "system" fn DllGetClassObject(class: *const GUID, iid: *const 
     // SAFETY: checked above.
     unsafe {
         *out = std::ptr::null_mut();
-        if *class != CLASS {
+        if *class != CLASS && *class != DETAILS_CLASS {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let f: IUnknown = Factory { _token: Token::new() }.into();
+        let f: IUnknown = Factory { details: *class == DETAILS_CLASS, _token: Token::new() }.into();
         f.query(iid, out)
     }
 }
