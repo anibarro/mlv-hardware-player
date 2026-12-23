@@ -50,10 +50,28 @@ jobs:
       - if: matrix.second
         run: |
           rustup target add ${{ matrix.second }}
+          cargo test --release --locked --target ${{ matrix.target }} -p mlv-finder
           cargo build --release --locked --target ${{ matrix.second }}
-          lipo -create -output both target/{${{ matrix.target }},${{ matrix.second }}}/release/mlv-player
-          mv both target/${{ matrix.target }}/release/mlv-player
-          mac/make-app.sh target/${{ matrix.target }}/release/mlv-player app
+          # Not together with the player, or it would get the player's features.
+          for target in ${{ matrix.target }} ${{ matrix.second }}; do
+            cargo build --release --locked --target $target -p mlv-finder
+          done
+          mkdir both
+          for file in mlv-player mlv-synth libmlv_finder.a; do
+            lipo -create -output both/$file target/{${{ matrix.target }},${{ matrix.second }}}/release/$file
+          done
+          mac/make-app.sh both/mlv-player both/libmlv_finder.a app
+      - name: Clip details in Spotlight
+        if: matrix.second
+        run: |
+          ditto "app/MLV Player.app" "/Applications/MLV Player.app"
+          both/mlv-synth details.MLV frames=12
+          open -a "/Applications/MLV Player.app"
+          sleep 5
+          pkill -x mlv-player
+          pluginkit -mA | grep io.github.anibarro.mlv-player.thumbnail
+          mdimport -t -d2 details.MLV > details.txt 2>&1
+          grep 'kMDItemLensModel = "EF-M22mm f/2 STM"' details.txt
       - name: Clips opened from Finder
         if: matrix.second
         run: |
@@ -70,6 +88,9 @@ jobs:
           done
           cat shots/log.txt
           pkill -x mlv-player
+          open shots
+          sleep 8
+          screencapture -x shots/finder.png
           rm shots/*.MLV
       - uses: actions/upload-artifact@v7
         if: matrix.second

@@ -52,6 +52,7 @@ fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Res
 fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Result {
     let events = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
     crate::mac::accept_files();
+    crate::mac::index_clips();
     let mut app = eframe::create_native("mlv-player", options, app, &events);
     Ok(events.run_app(&mut app)?)
 }

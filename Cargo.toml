@@ -1,8 +1,8 @@
 [workspace]
-members = ["explorer", "setup"]
+members = ["explorer", "finder", "setup"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -66,7 +66,7 @@ features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSUserDefaults"], optional = true }
 winit = { version = "0.30", default-features = false, optional = true }
 
 [profile.release]

@@ -48,6 +48,17 @@ it once, close the message, then go to System Settings > Privacy & Security,
 scroll down and click **Open Anyway**. After that it opens normally, also with a
 double click on an `.MLV` file.
 
+Opening it once also adds to Finder:
+
+- thumbnails of `.MLV` clips;
+- the size and length of a clip in the preview pane, and also the frame rate,
+  camera, lens and exposure in the Get Info window, under More Info. View > Show
+  Preview Options, with a clip selected, adds those to the pane too.
+
+The details come from Spotlight. They are missing on disks that Spotlight
+doesn't index, and take a few minutes to appear for clips that were there
+before the player.
+
 ## Fixes
 
 | Fix | Default |
