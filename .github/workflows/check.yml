@@ -62,7 +62,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
-          mkdir ~/Old; both/mlv-synth ~/Old/a.MLV frames=12; both/mlv-synth ~/Old/b.MLV frames=12; sleep 15
+          mkdir ~/Old; both/mlv-synth '/Users/runner/Old/c d ñ.MLV' frames=12; both/mlv-synth ~/Old/a.MLV frames=12; both/mlv-synth ~/Old/b.MLV frames=12; sleep 15
           Q="kMDItemContentType == 'io.github.anibarro.mlv' && kMDItemPixelWidth != '*'"
           ditto "app/MLV Player.app" "/Applications/MLV Player.app"
           open -a "/Applications/MLV Player.app" --stderr /tmp/err.txt
