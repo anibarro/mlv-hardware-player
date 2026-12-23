@@ -36,7 +36,7 @@ jobs:
           sw_vers; csrutil status
           ditto -c -k --keepParent "app/MLV Player.app" p.zip; ditto -x -k p.zip /Applications; rm -rf app
       - name: older clips
-        timeout-minutes: 5
+        timeout-minutes: 9
         run: |
           set +e
           A="/Applications/MLV Player.app"; export A
@@ -62,8 +62,13 @@ jobs:
           for i in $(seq 8); do mdls -name kMDItemLensModel ~/Test/first.MLV | grep -q EF-M && break; sleep 4; done; date; mdls -name kMDItemContentType -name kMDItemLensModel ~/Test/first.MLV
           /tmp/shot after ~/Test
           mkdir ~/Fresh; cp ~/Test/first.MLV ~/Fresh/fresh.MLV; /tmp/shot fresh ~/Fresh
-          spctl --status
+          spctl --status; sw_vers -productVersion; csrutil status
+          echo "== offered"; pluginkit -m -p com.apple.quicklook.thumbnail; echo "== all"; pluginkit -mAvvv -p com.apple.quicklook.thumbnail | head -40
+          LS=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          echo "== record"; $LS -dump | grep -A60 "MLV Thumbnails" | cut -c1-300 | head -90
+          echo "== discovery"; /tmp/t 60 log show --last 4m --info --debug --style compact --predicate 'process CONTAINS "ThumbnailsAgent" AND (subsystem CONTAINS "extensionkit" OR subsystem CONTAINS "PlugInKit")' | grep -i "discover" | cut -c1-1500 | tail -8
+          for how in ignore default use; do pluginkit -e $how -i io.github.anibarro.mlv-player.thumbnail; sleep 2; echo "== $how"; pluginkit -m -p com.apple.quicklook.thumbnail; mkdir ~/F$how; cp ~/Test/first.MLV ~/F$how/$how.MLV; /tmp/shot $how ~/F$how; done
       - name: pictures
         timeout-minutes: 2
         run: |
-          for f in before after fresh; do [ -f /tmp/$f.png ] || continue; sips -Z 1000 -s format jpeg -s formatOptions 40 /tmp/$f.png --out /tmp/$f.jpg >/dev/null; echo "BEGIN $f"; base64 -b 120 -i /tmp/$f.jpg; echo "END $f"; done
+          for f in before after fresh ignore default use; do [ -f /tmp/$f.png ] || continue; sips -Z 1000 -s format jpeg -s formatOptions 40 /tmp/$f.png --out /tmp/$f.jpg >/dev/null; echo "BEGIN $f"; base64 -b 120 -i /tmp/$f.jpg; echo "END $f"; done
