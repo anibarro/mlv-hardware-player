@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "mlv-explorer"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "mlv-player",
  "windows",
@@ -1443,14 +1443,14 @@ dependencies = [
 
 [[package]]
 name = "mlv-finder"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "mlv-player",
 ]
 
 [[package]]
 name = "mlv-player"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "cpal",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "mlv-setup"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "mlv-player",
  "windows",

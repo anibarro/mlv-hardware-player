@@ -67,26 +67,51 @@ pub fn start_addons() {
     if !addon.exists() || addon.components().any(|c| c.as_os_str() == "AppTranslocation") {
         return;
     }
-    const KEY: &str = "ClipsIndexedBy";
+    // Two steps, because the second takes minutes and starts over when the player
+    // is closed before, while the first clears every saved thumbnail.
+    const STARTED: &str = "AddonsStartedBy";
+    const INDEXED: &str = "ClipsIndexedBy";
     let this = format!("{} {}", env!("CARGO_PKG_VERSION"), addon.display());
-    let done = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(KEY));
-    if done.is_some_and(|by| by.to_string() == this) {
+    let started = setting(STARTED).is_some_and(|by| by == this);
+    if started && setting(INDEXED).is_some_and(|by| by == this) {
         return;
     }
     std::thread::spawn(move || {
         // Once macOS has registered the add-ons.
         std::thread::sleep(Duration::from_secs(5));
-        renew_thumbnails();
-        let r = import("-r", addon.as_os_str()).and_then(|_| import_older_clips());
-        match r {
-            // SAFETY: the value is a string, which settings can hold.
-            Ok(()) => unsafe {
-                let settings = NSUserDefaults::standardUserDefaults();
-                settings.setObject_forKey(Some(&NSString::from_str(&this)), &NSString::from_str(KEY));
-            },
-            Err(e) => log::warn!("the details of older clips won't show in Finder: {e}"),
+        if !started {
+            renew_thumbnails();
+            if let Err(e) = import("-r", addon.as_os_str()) {
+                log::warn!("clip details won't show in Finder: {e}");
+                return;
+            }
+            if thumbnails_registered() {
+                set_setting(STARTED, &this);
+            }
+        }
+        match import_older_clips() {
+            Ok(()) => set_setting(INDEXED, &this),
+            Err(e) => {
+                log::warn!("the details of older clips won't show in Finder: {e}");
+                // Not the add-on being new any more, so don't try forever.
+                if started {
+                    set_setting(INDEXED, &this);
+                }
+            }
         }
     });
+}
+
+fn setting(key: &str) -> Option<String> {
+    NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(key)).map(|v| v.to_string())
+}
+
+fn set_setting(key: &str, value: &str) {
+    // SAFETY: the value is a string, which settings can hold.
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .setObject_forKey(Some(&NSString::from_str(value)), &NSString::from_str(key));
+    }
 }
 
 /// The service, an add-on of the last version that still runs and the pictures it
@@ -97,6 +122,11 @@ fn renew_thumbnails() {
         let _ = Command::new("/usr/bin/pkill").args(["-9", "-f", name]).status();
     }
     let _ = Command::new("/usr/bin/qlmanage").args(["-r", "cache"]).output();
+}
+
+fn thumbnails_registered() -> bool {
+    let list = Command::new("/usr/bin/pluginkit").args(["-m", "-i", "io.github.anibarro.mlv-player.thumbnail"]).output();
+    list.is_ok_and(|l| !l.stdout.is_empty())
 }
 
 /// macOS 27 accepts the request for all clips but does nothing, so this asks for

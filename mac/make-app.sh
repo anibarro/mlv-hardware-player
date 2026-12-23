@@ -17,7 +17,7 @@ compile() {
 
 mkdir -p "$app/MacOS" "$app/Resources"
 cp "$1" "$app/MacOS/mlv-player"
-cp "$here/icon.icns" "$here/../LICENSE" "$app/Resources/"
+cp "$here/icon.icns" "$here/../LICENSE" "$here/../THIRD-PARTY-LICENSES.txt" "$app/Resources/"
 plist "$here/Info.plist" "$app"
 
 thumbnail="$app/PlugIns/Thumbnail.appex"
