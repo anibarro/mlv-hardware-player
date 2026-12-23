@@ -7,9 +7,13 @@ use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSString, NSURL, NSUserDefaults};
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
 
 static OPENED: Mutex<(Option<PathBuf>, Option<egui::Context>)> = Mutex::new((None, None));
 
@@ -62,16 +66,37 @@ pub fn index_clips() {
     if !addon.exists() || addon.components().any(|c| c.as_os_str() == "AppTranslocation") {
         return;
     }
-    let settings = NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str("ClipsIndexedBy");
-    let this = NSString::from_str(&format!("{} {}", env!("CARGO_PKG_VERSION"), addon.display()));
-    if settings.stringForKey(&key).is_some_and(|by| by == this) {
+    const KEY: &str = "ClipsIndexedBy";
+    let this = format!("{} {}", env!("CARGO_PKG_VERSION"), addon.display());
+    let done = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(KEY));
+    if done.is_some_and(|by| by.to_string() == this) {
         return;
     }
-    std::thread::spawn(move || match Command::new("/usr/bin/mdimport").arg("-r").arg(&addon).output() {
-        Ok(o) if o.status.success() => {}
-        r => log::warn!("the details of older clips won't show in Finder: {r:?}"),
+    std::thread::spawn(move || {
+        let r = import("-r", [addon.into_os_string()]).and_then(|_| {
+            // macOS 27 accepts that request but does nothing.
+            std::thread::sleep(Duration::from_secs(20));
+            let clips = clips_without_details()?;
+            if clips.is_empty() { Ok(()) } else { import("-i", clips) }
+        });
+        match r {
+            // SAFETY: the value is a string, which settings can hold.
+            Ok(()) => unsafe {
+                let settings = NSUserDefaults::standardUserDefaults();
+                settings.setObject_forKey(Some(&NSString::from_str(&this)), &NSString::from_str(KEY));
+            },
+            Err(e) => log::warn!("the details of older clips won't show in Finder: {e}"),
+        }
     });
-    // SAFETY: the value is a string, which settings can hold.
-    unsafe { settings.setObject_forKey(Some(&this), &key) };
+}
+
+fn import(how: &str, paths: impl IntoIterator<Item = OsString>) -> io::Result<()> {
+    let out = Command::new("/usr/bin/mdimport").arg(how).args(paths).output()?;
+    if out.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&out.stderr))) }
+}
+
+fn clips_without_details() -> io::Result<Vec<OsString>> {
+    let query = "kMDItemContentType == 'io.github.anibarro.mlv' && kMDItemPixelWidth != '*'";
+    let out = Command::new("/usr/bin/mdfind").args(["-0", query]).output()?;
+    Ok(out.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| OsString::from_vec(p.to_vec())).collect())
 }

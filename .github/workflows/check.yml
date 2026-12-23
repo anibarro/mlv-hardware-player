@@ -1,0 +1,69 @@
+name: check
+on: push
+permissions: { contents: read }
+jobs:
+  mac:
+    strategy: { fail-fast: false, matrix: { os: [xcode-27] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v5
+        id: cache
+        with: { path: both, key: "both-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'finder/src/*', 'src/**', 'Cargo.toml') }}" }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do cargo build --release --target $t -p mlv-finder; cargo build --release --target $t; done
+          mkdir both
+          for f in mlv-player mlv-synth libmlv_finder.a; do lipo -create -output both/$f target/{aarch64,x86_64}-apple-darwin/release/$f; done
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with: { path: both, key: "${{ steps.cache.outputs.cache-primary-key }}" }
+      - run: |
+          mac/make-app.sh both/mlv-player both/libmlv_finder.a app
+          du -sh "app/MLV Player.app"; find app -type f -exec ls -l {} +
+          cat > /tmp/t <<'S'
+          #!/bin/sh
+          # t SECONDS COMMAND...
+          echo "+ $*"
+          exec perl -e 'alarm shift; exec @ARGV' "$@"
+          S
+          chmod +x /tmp/t; mkdir -p ~/Test ~/out
+          both/mlv-synth ~/Test/first.MLV frames=100
+          both/mlv-synth ~/Test/second.MLV frames=60 size=1280x720 camera=80000285 focus=0
+          sw_vers; csrutil status
+          ditto -c -k --keepParent "app/MLV Player.app" p.zip; ditto -x -k p.zip /Applications; rm -rf app
+      - name: older clips
+        timeout-minutes: 5
+        run: |
+          set +e
+          A="/Applications/MLV Player.app"; export A
+          sleep 20; date; mdls -name kMDItemContentType -name kMDItemLensModel ~/Test/first.MLV
+          # The version before the add-ons, looked at by Finder.
+          mv "$A" /tmp/new.app; ditto /tmp/new.app "$A"; rm -rf "$A/Contents/PlugIns" "$A/Contents/Library"
+          sed -i "" 's/0\.5\.1/0.4.0/' "$A/Contents/Info.plist"; codesign --force --sign - "$A"
+          /tmp/t 20 open -a "$A"; sleep 5; pkill -x mlv-player
+          cat > /tmp/shot <<'S'
+          #!/bin/bash
+          # shot NAME FOLDER
+          /tmp/t 20 osascript -e 'tell application "Finder"' -e activate -e 'close every window' -e "set w to make new Finder window to (POSIX file \"$2\" as alias)" -e 'set bounds of w to {0, 30, 1010, 600}' -e 'set current view of w to icon view' -e 'end tell' >/dev/null
+          sleep 12; /tmp/t 10 screencapture -x /tmp/$1.png
+          echo "== $1"; /tmp/t 20 pluginkit -mAv | grep -i mlv
+          /tmp/t 50 log show --last 25s --info --style compact --predicate 'process CONTAINS "ThumbnailsAgent"' 2>/dev/null | grep -i "mlv-player\|AudiovisualExt\|Error\|remap\|quarantin" | cut -c1-420 | head -14
+          S
+          chmod +x /tmp/shot; /tmp/shot before ~/Test
+          # The new one, marked as downloaded and approved.
+          rm -rf "$A"; ditto /tmp/new.app "$A"
+          find "$A" -exec xattr -w com.apple.quarantine "00c1;$(printf %x $(date +%s));Safari;$(uuidgen)" {} \;
+          xattr -w com.apple.quarantine "01c1;$(printf %x $(date +%s));Safari;$(uuidgen)" "$A"
+          /tmp/t 20 open -a "$A" --stderr /tmp/err.txt; sleep 45; pkill -x mlv-player; cat /tmp/err.txt; defaults read io.github.anibarro.mlv-player
+          for i in $(seq 8); do mdls -name kMDItemLensModel ~/Test/first.MLV | grep -q EF-M && break; sleep 4; done; date; mdls -name kMDItemContentType -name kMDItemLensModel ~/Test/first.MLV
+          /tmp/shot after ~/Test
+          mkdir ~/Fresh; cp ~/Test/first.MLV ~/Fresh/fresh.MLV; /tmp/shot fresh ~/Fresh
+          spctl --status
+      - name: pictures
+        timeout-minutes: 2
+        run: |
+          for f in before after fresh; do [ -f /tmp/$f.png ] || continue; sips -Z 1000 -s format jpeg -s formatOptions 40 /tmp/$f.png --out /tmp/$f.jpg >/dev/null; echo "BEGIN $f"; base64 -b 120 -i /tmp/$f.jpg; echo "END $f"; done
