@@ -40,13 +40,6 @@ jobs:
           $bin = "$PWD\target\${{ matrix.target }}\release"
           & "$bin\mlv-synth.exe" "$env:TEMP\details.MLV" | Out-Default
           $read = "(New-Object -ComObject Shell.Application).Namespace(`$env:TEMP).ParseName('details.MLV').ExtendedProperty('System.Photo.LensModel')"
-          # TEMPORARY: does a registration for one user count?
-          $c = '{b3f0c7a4-5d21-4e68-8c9a-71e2d84b6f35}'
-          New-Item "HKCU:\Software\Classes\CLSID\$c\InprocServer32" -Force -Value "$bin\mlv_explorer.dll" | New-ItemProperty -Name ThreadingModel -Value Apartment | Out-Null
-          New-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\.mlv' -Force -Value $c | Out-Null
-          Write-Host "for one user: [$(powershell -NoProfile -Command $read)]"
-          Remove-Item "HKCU:\Software\Classes\CLSID\$c" -Recurse
-          Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\.mlv'
           foreach ($step in @('--add-details', 'EF-M22mm f/2 STM'), @('--remove-details', '')) {
             $p = Start-Process "$bin\mlv-player-setup.exe" $step[0] -Wait -PassThru
             $lens = "$(powershell -NoProfile -Command $read)"
