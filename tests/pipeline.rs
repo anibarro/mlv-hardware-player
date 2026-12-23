@@ -193,8 +193,10 @@ fn dual_iso_is_merged() {
     let off = psnr(&render(&clip, &Fixes { dual_iso: Auto::Off, ..Fixes::default() }, &linear(&clip), 1), &want);
     let on = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
     println!("dual ISO: {off:.1} -> {on:.1} dB");
-    assert!(on > 28.0 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
+    assert!(on > 41.5 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
     assert!(dir.clip(&Spec { noise: 6.0, ..plain() }).analysis.dual_iso.is_none());
+    let late = dir.clip(&Spec { single_iso: 1, frames: 9, ..s });
+    assert!((late.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.03);
 }
 
 #[test]

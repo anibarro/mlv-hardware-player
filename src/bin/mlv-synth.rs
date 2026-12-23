@@ -29,6 +29,7 @@ fn set(s: &mut Spec, key: &str, v: &str) -> Option<()> {
         "hot" => s.hot_pixels = v.parse().ok()?,
         "noise" => s.noise = v.parse().ok()?,
         "dual_iso" => s.dual_iso = v.parse().ok()?,
+        "single_iso" => s.single_iso = v.parse().ok()?,
         "sampling" => s.sampling = pair(v, ',')?,
         "split" => s.split = v.parse().ok()?,
         "range" => s.range = v.parse().ok()?,

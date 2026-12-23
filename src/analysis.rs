@@ -112,26 +112,38 @@ pub fn analyse(m: &Mlv, focus: &Mask) -> Result<Analysis, String> {
     let mut picks = vec![0, last / 2, last];
     picks.dedup();
     // A few unreadable frames shouldn't stop the clip from opening.
-    let frames: Vec<Frame> = std::thread::scope(|s| {
+    let mut frames: Vec<Frame> = std::thread::scope(|s| {
         let jobs: Vec<_> = picks.iter().map(|&i| s.spawn(move || decode_frame(m, i))).collect();
         jobs.into_iter().filter_map(|j| j.join().ok()?.ok()).collect()
     });
-    let first = match frames.first() {
-        Some(_) => &frames[0],
+    let pan = match frames.first() {
+        Some(f) => f.pan,
         None => return Err(decode_frame(m, 0).err().unwrap_or_else(|| "no readable frames".into())),
     };
+    let tagged = matches!(m.meta.dual_iso, Some((mode, _)) if mode != 0);
+    let ratio = if tagged { 1.25 } else { 1.8 };
+    // Cameras can record a frame or two before dual ISO takes effect.
+    let dual: Vec<bool> = frames.iter().map(|f| dark_row(m, f, ratio).is_some()).collect();
+    if let [false, true, rest @ ..] = &dual[..]
+        && rest.iter().all(|&d| d)
+    {
+        match decode_frame(m, last / 4) {
+            Ok(f) if dark_row(m, &f, ratio).is_some() => frames[0] = f,
+            _ => drop(frames.remove(0)),
+        }
+    }
+    let first = &frames[0];
     let images: Vec<Image> = frames.iter().map(|f| Image::new(m, f)).collect();
     let img = &images[0];
 
-    let tagged = matches!(m.meta.dual_iso, Some((mode, _)) if mode != 0);
-    let dual_iso = dark_row(m, first, if tagged { 1.25 } else { 1.8 })
+    let dual_iso = dark_row(m, first, ratio)
         .and_then(|row| match_exposures(img, row))
         .filter(|d| d.gain > if tagged { 1.2 } else { 1.8 });
     let (stripes, stripes_needed) = if dual_iso.is_some() { ([1.0; 8], false) } else { stripes(img) };
 
     let mut bad: Option<Vec<(u16, u16)>> = None;
     for (f, img) in frames.iter().zip(&images) {
-        let skip = if f.pan == first.pan { Some(focus) } else { None };
+        let skip = if f.pan == pan { Some(focus) } else { None };
         let (cx, cy) = ((f.pan.0 + 7) & !7, f.pan.1 & !1);
         let found: Vec<_> = find_bad_pixels(img, skip, dual_iso.is_some(), frames.len() >= 3)
             .iter()
