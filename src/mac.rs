@@ -73,17 +73,7 @@ pub fn index_clips() {
         return;
     }
     std::thread::spawn(move || {
-        let r = import("-r", addon.as_os_str()).and_then(|_| {
-            // macOS 27 accepts that request but does nothing.
-            std::thread::sleep(Duration::from_secs(20));
-            for clip in clips_without_details()? {
-                // Given several files, it only reads the first.
-                if let Err(e) = import("-i", &clip) {
-                    log::warn!("{}: {e}", clip.display());
-                }
-            }
-            Ok(())
-        });
+        let r = import("-r", addon.as_os_str()).and_then(|_| import_older_clips());
         match r {
             // SAFETY: the value is a string, which settings can hold.
             Ok(()) => unsafe {
@@ -95,13 +85,38 @@ pub fn index_clips() {
     });
 }
 
+/// macOS 27 accepts the request for all clips but does nothing, so this asks for
+/// each one that has no details yet.
+fn import_older_clips() -> io::Result<()> {
+    let (mut first, mut last) = (None, 0);
+    // macOS may need minutes to notice a new add-on, and until then reads the
+    // clips without it.
+    for _ in 0..15 {
+        std::thread::sleep(Duration::from_secs(20));
+        let clips = clips_without_details()?;
+        let first = *first.get_or_insert(clips.len());
+        // Those that stay behind when others got theirs are damaged.
+        if clips.is_empty() || clips.len() < first && clips.len() == last {
+            return Ok(());
+        }
+        last = clips.len();
+        for clip in clips {
+            // Given several files, it only reads the first.
+            if let Err(e) = import("-i", &clip) {
+                log::warn!("{}: {e}", clip.display());
+            }
+        }
+    }
+    Err(io::Error::other("Spotlight doesn't use the add-on"))
+}
+
 fn import(how: &str, path: &OsStr) -> io::Result<()> {
     let out = Command::new("/usr/bin/mdimport").arg(how).arg(path).output()?;
     if out.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&out.stderr))) }
 }
 
 fn clips_without_details() -> io::Result<Vec<OsString>> {
-    let query = "kMDItemContentType == 'io.github.anibarro.mlv' && kMDItemPixelWidth != '*'";
+    let query = "kMDItemFSName == '*.mlv'c && kMDItemPixelWidth != '*'";
     let out = Command::new("/usr/bin/mdfind").args(["-0", query]).output()?;
     Ok(out.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| OsString::from_vec(p.to_vec())).collect())
 }
