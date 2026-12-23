@@ -7,7 +7,7 @@ use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSString, NSURL, NSUserDefaults};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -73,11 +73,16 @@ pub fn index_clips() {
         return;
     }
     std::thread::spawn(move || {
-        let r = import("-r", [addon.into_os_string()]).and_then(|_| {
+        let r = import("-r", addon.as_os_str()).and_then(|_| {
             // macOS 27 accepts that request but does nothing.
             std::thread::sleep(Duration::from_secs(20));
-            let clips = clips_without_details()?;
-            if clips.is_empty() { Ok(()) } else { import("-i", clips) }
+            for clip in clips_without_details()? {
+                // Given several files, it only reads the first.
+                if let Err(e) = import("-i", &clip) {
+                    log::warn!("{}: {e}", clip.display());
+                }
+            }
+            Ok(())
         });
         match r {
             // SAFETY: the value is a string, which settings can hold.
@@ -90,8 +95,8 @@ pub fn index_clips() {
     });
 }
 
-fn import(how: &str, paths: impl IntoIterator<Item = OsString>) -> io::Result<()> {
-    let out = Command::new("/usr/bin/mdimport").arg(how).args(paths).output()?;
+fn import(how: &str, path: &OsStr) -> io::Result<()> {
+    let out = Command::new("/usr/bin/mdimport").arg(how).arg(path).output()?;
     if out.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&out.stderr))) }
 }
 
