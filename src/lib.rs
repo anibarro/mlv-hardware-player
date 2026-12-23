@@ -17,6 +17,8 @@ pub mod gpu;
 pub mod install;
 pub mod lj92;
 pub mod lut;
+#[cfg(all(target_os = "macos", feature = "player"))]
+mod mac;
 pub mod mlv;
 pub mod player;
 pub mod settings;

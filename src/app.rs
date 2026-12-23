@@ -40,11 +40,27 @@ pub fn run(file: Option<PathBuf>) -> Result<(), String> {
         wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
         ..Default::default()
     };
-    eframe::run_native("mlv-player", options, Box::new(|cc| Ok(Box::new(App::new(cc, file)?))))
-        .map_err(|e| format!("Couldn't start the player: {e}"))
+    start(options, Box::new(|cc| Ok(Box::new(App::new(cc, file)?)))).map_err(|e| format!("Couldn't start the player: {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Result {
+    eframe::run_native("mlv-player", options, app)
+}
+
+#[cfg(target_os = "macos")]
+fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Result {
+    let events = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    crate::mac::accept_files();
+    let mut app = eframe::create_native("mlv-player", options, app, &events);
+    Ok(events.run_app(&mut app)?)
 }
 
 fn icon() -> egui::IconData {
+    // The Dock shows the one of the app bundle.
+    if cfg!(target_os = "macos") {
+        return egui::IconData::default();
+    }
     let mut png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png")))
         .read_info()
         .expect("built-in icon");
@@ -598,10 +614,11 @@ impl App {
         let (w, h) = l.clip.display_size();
         let fit = (area.width() * ppp / w).min(area.height() * ppp / h);
 
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        // The wheel, or two fingers spread on a touchpad.
+        let by = ui.input(|i| (i.smooth_scroll_delta.y * 0.004).exp() * i.zoom_delta());
         let mut scale = if self.zoom > 0.0 { self.zoom } else { fit };
-        if let (Some(at), true) = (r.hover_pos(), scroll != 0.0) {
-            let new = (scale * (scroll * 0.004).exp()).clamp(fit.min(1.0), 16.0);
+        if let (Some(at), true) = (r.hover_pos(), by != 1.0) {
+            let new = (scale * by).clamp(fit.min(1.0), 16.0);
             // Keep the point under the cursor where it is.
             let off = (at - area.center()) * ppp / vec2(w, h);
             self.centre += off / scale - off / new;
@@ -907,6 +924,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.handle_events(&ctx);
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
+            self.open(&ctx, p);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::mac::opened(&ctx) {
             self.open(&ctx, p);
         }
         self.keys(&ctx);

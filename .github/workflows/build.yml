@@ -53,15 +53,39 @@ jobs:
           cargo build --release --locked --target ${{ matrix.second }}
           lipo -create -output both target/{${{ matrix.target }},${{ matrix.second }}}/release/mlv-player
           mv both target/${{ matrix.target }}/release/mlv-player
+          mac/make-app.sh target/${{ matrix.target }}/release/mlv-player app
+      - name: Clips opened from Finder
+        if: matrix.second
+        run: |
+          bin=target/${{ matrix.target }}/release
+          mkdir shots
+          $bin/mlv-synth shots/first.MLV frames=240
+          $bin/mlv-synth shots/second.MLV frames=240 size=1280x720 camera=80000285 focus=0
+          $bin/mlv-player --bench shots/first.MLV
+          # Once to start the player, once while it runs.
+          for clip in first second; do
+            open -a "$PWD/app/MLV Player.app" --stderr "$PWD/shots/log.txt" "shots/$clip.MLV"
+            sleep 8
+            screencapture -x shots/$clip.png
+          done
+          cat shots/log.txt
+          pkill -x mlv-player
+          rm shots/*.MLV
+      - uses: actions/upload-artifact@v7
+        if: matrix.second
+        with:
+          name: mac-screenshots
+          path: shots
       - name: Collect
         shell: bash
         run: |
           mkdir dist
           cp README.md LICENSE dist/
-          cp target/${{ matrix.target }}/release/mlv-player${{ matrix.exe }} dist/
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp target/${{ matrix.target }}/release/mlv-player-setup.exe dist/
-          fi
+          case "$RUNNER_OS" in
+            macOS) ditto -c -k --keepParent "app/MLV Player.app" "dist/MLV Player for Mac.zip" ;;
+            Windows) cp target/${{ matrix.target }}/release/mlv-player{,-setup}.exe dist/ ;;
+            *) cp target/${{ matrix.target }}/release/mlv-player dist/ ;;
+          esac
       - uses: actions/upload-artifact@v7
         with:
           name: mlv-player-${{ matrix.name }}

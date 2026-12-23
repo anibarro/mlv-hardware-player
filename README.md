@@ -38,6 +38,16 @@ setup file can be deleted afterwards. It adds:
 leaves `.MLV` files alone. Neither it nor `mlv-player --uninstall --quiet`
 changes the clip details, which need an administrator.
 
+## Installing on a Mac
+
+Unzip the download and drag **MLV Player** to the Applications folder. It runs
+on Apple and Intel processors, from macOS 11 on.
+
+The program isn't registered with Apple, so macOS blocks it the first time. Open
+it once, close the message, then go to System Settings > Privacy & Security,
+scroll down and click **Open Anyway**. After that it opens normally, also with a
+double click on an `.MLV` file.
+
 ## Fixes
 
 | Fix | Default |
