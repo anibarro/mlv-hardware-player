@@ -70,8 +70,14 @@ jobs:
           sleep 5
           pkill -x mlv-player
           pluginkit -mA | grep io.github.anibarro.mlv-player.thumbnail
-          mdimport -t -d2 details.MLV > details.txt 2>&1
-          grep 'kMDItemLensModel = "EF-M22mm f/2 STM"' details.txt
+          # macOS needs a moment to find the add-on.
+          for try in {1..20}; do
+            mdimport -t -d2 "$PWD/details.MLV" > details.txt 2>&1 || true
+            grep 'kMDItemLensModel = "EF-M22mm f/2 STM"' details.txt && exit
+            sleep 5
+          done
+          cat details.txt
+          exit 1
       - name: Clips opened from Finder
         if: matrix.second
         run: |
