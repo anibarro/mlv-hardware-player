@@ -4,7 +4,7 @@ permissions: { contents: read, actions: read }
 jobs:
   half:
     strategy: { matrix: { target: [x86_64-apple-darwin, aarch64-apple-darwin] } }
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable && rustup target add ${{ matrix.target }}
@@ -14,7 +14,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: "half-${{ matrix.target }}", path: half }
   test:
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -22,7 +22,7 @@ jobs:
       - run: cargo test --release --locked -p mlv-finder
   app0:
     needs: half
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
@@ -51,7 +51,7 @@ jobs:
           path: dist
   checks:
     needs: app0
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
@@ -108,7 +108,7 @@ jobs:
           path: shots
   finder:
     needs: app0
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/download-artifact@v7
         with: { path: new, name: mlv-player-macos-universal }
