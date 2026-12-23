@@ -29,6 +29,8 @@ pub struct Spec {
     pub noise: f32,
     /// Ratio between the two exposures, 1 = off.
     pub dual_iso: f32,
+    /// Frames at the start that were recorded before dual ISO took effect.
+    pub single_iso: u32,
     /// Pixels combined per axis.
     pub sampling: (u8, u8),
     /// Frames per file, 0 = everything in one.
@@ -60,6 +62,7 @@ impl Default for Spec {
             hot_pixels: 40,
             noise: 3.0,
             dual_iso: 1.0,
+            single_iso: 0,
             sampling: (3, 3),
             split: 0,
             range: 12952,
@@ -166,14 +169,15 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
     let shift = 14 - s.bits;
     let mut rng = Rng(0x9e37_79b9 ^ (n + 1).wrapping_mul(0x0100_0193));
     let white = BLACK + s.range as f32;
+    let dual_iso = if n < s.single_iso { 1.0 } else { s.dual_iso };
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
             let ch = (x & 1) + (y & 1);
             let light = scene(x as f32, y as f32, w as f32, h as f32, t)[ch] * (neutral[ch] / top) as f32;
-            let mut v = light * s.range as f32 / s.dual_iso.sqrt();
-            if s.dual_iso > 1.0 && y % 4 >= 2 {
-                v *= s.dual_iso;
+            let mut v = light * s.range as f32 / dual_iso.sqrt();
+            if dual_iso > 1.0 && y % 4 >= 2 {
+                v *= dual_iso;
             }
             if s.stripes {
                 v /= STRIPE_GAIN[x & 7];
