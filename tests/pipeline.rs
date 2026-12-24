@@ -208,8 +208,8 @@ fn frames_before_dual_iso_starts() {
     let single = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 0), &truth(&Spec { dual_iso: 1.0, ..s.clone() }, &clip, 0));
     println!("one exposure: {single:.1} dB");
     assert!(single > 39.0, "{single:.1} dB");
-    // Two frames with other levels, as in a clip from an EOS M.
-    let clip = dir.clip(&Spec { late_start: true, range: 793, noise: 0.5, ..s });
+    // Two frames with other levels than the rest.
+    let clip = dir.clip(&Spec { late_start: true, range: 800, noise: 0.5, ..s });
     assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.05);
     assert_eq!(clip.analysis.first_settled, 2);
     let look = linear(&clip);

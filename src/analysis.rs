@@ -418,8 +418,8 @@ mod tests {
         let mut clipped = hist(&|v| if v < 3490.0 { bell(v, 2500.0, 400.0, 900.0) } else { 0.0 });
         clipped[3490] = 9000;
         assert_eq!(clip_level(&clipped, 2047, 3817), Some(3490));
-        // A few highlights that thin out over many levels, from an EOS 6D clip.
-        let tail = [1173, 1140, 1085, 788, 718, 513, 307, 160, 114, 58, 28, 3, 2, 0, 4, 0, 3];
+        // A few highlights that thin out over many levels.
+        let tail: [u32; 17] = std::array::from_fn(|i| (1200.0 * (-(i as f32 / 5.0).powi(2)).exp()) as u32 + 2);
         let mut seed = 1u32;
         let mut sparse = vec![0; 1 << 14];
         for (i, &n) in tail.iter().enumerate() {

@@ -177,7 +177,7 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
     let shift = 14 - s.bits;
     let mut rng = Rng(0x9e37_79b9 ^ (n + 1).wrapping_mul(0x0100_0193));
     if s.late_start && n == 1 {
-        return (0..w * h).map(|i| if i % 999 == 0 { 16370 } else { (rng.next() * 868.0) as u16 >> shift }).collect();
+        return (0..w * h).map(|i| if i % 999 == 0 { 16000 } else { (rng.next() * 900.0) as u16 >> shift }).collect();
     }
     let range = if s.late_start && n == 0 { 12952.0 } else { s.range as f32 };
     let white = BLACK + range;
@@ -217,14 +217,13 @@ pub fn sun(s: &Spec) -> (f32, f32, f32) {
     (s.width as f32 * 0.8, s.height as f32 * 0.2, s.height as f32 * 0.09)
 }
 
-/// Levels measured in an EOS M clip: the low ISO rows stay at 0.845 of the range
-/// in the middle, and all rows dip to 0.82 around it.
+/// The low ISO rows stay below white in the middle, and all rows dip around it.
 fn sunlit(s: &Spec, x: usize, y: usize, v: f32, range: f32, bright: bool) -> f32 {
     let (cx, cy, r) = sun(s);
     let d = (x as f32 - cx).hypot(y as f32 - cy) / r;
     let level = match d {
-        d if d < 0.35 => if bright { 1.0 } else { 0.845 },
-        d if d < 0.45 => 0.82,
+        d if d < 0.35 => if bright { 1.0 } else { 0.85 },
+        d if d < 0.45 => 0.8,
         d if d < 1.0 => 1.0,
         _ => return v,
     };

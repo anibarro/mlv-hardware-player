@@ -61,8 +61,10 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
                 (cell, top)
             };
             let mut cell = cell_at(y).0;
+            // All colours alike is the sun, see `sun` in raw.wgsl.
+            let sun = dual.is_some() && cell.iter().all(|&(v, n)| n == 0 || v / n as f32 > 0.74);
             // The brighter exposure has far less noise, as long as it isn't blown.
-            if let Some(d) = dual.filter(|_| y + 3 < h) {
+            if let Some(d) = dual.filter(|_| !sun && y + 3 < h) {
                 let (bright, top) = cell_at(y + 2);
                 if top < 0.8 {
                     cell = bright.map(|(v, n)| ((v - n as f32 * d.offset / white) / d.gain, n));
@@ -74,10 +76,8 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
                     last[c] = cell[c].0 / cell[c].1 as f32;
                 }
             }
-            // All colours alike is the sun, see `sun` in raw.wgsl.
-            let blown = dual.is_some() && last.iter().all(|&v| v > 0.74);
             let sum = &mut sums[row + x * tw / w];
-            sum.0.iter_mut().zip(develop.balance(if blown { [1.0; 3] } else { last })).for_each(|(s, v)| *s += v);
+            sum.0.iter_mut().zip(develop.balance(if sun { [1.0; 3] } else { last })).for_each(|(s, v)| *s += v);
             sum.1 += 1;
         }
     }
