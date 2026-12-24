@@ -153,19 +153,33 @@ pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, 
         }
     }
     let first = &frames[0];
-    let images: Vec<Image> = frames.iter().map(|f| Image::new(m, f)).collect();
+    let images: Vec<Image> = std::thread::scope(|s| {
+        let jobs: Vec<_> = frames.iter().map(|f| s.spawn(move || Image::new(m, f))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    });
     let img = &images[0];
 
     let dual_iso = dark_row(m, first, ratio)
         .and_then(|row| match_exposures(img, row))
         .filter(|d| d.gain > if tagged { 1.2 } else { 1.8 });
-    let (stripes, stripes_needed) = if dual_iso.is_some() { ([1.0; 8], false) } else { stripes(img) };
+    let ((stripes, stripes_needed), auto_wb, defects) = std::thread::scope(|s| {
+        let stripes = s.spawn(|| if dual_iso.is_some() { ([1.0; 8], false) } else { stripes(img) });
+        let wb = s.spawn(|| auto_wb(m, img, dual_iso));
+        let defects: Vec<Vec<usize>> = frames
+            .iter()
+            .zip(&images)
+            .map(|(f, img)| {
+                let skip = if f.pan == pan { Some(focus) } else { None };
+                find_bad_pixels(img, skip, dual_iso.is_some(), frames.len() >= 3)
+            })
+            .collect();
+        (stripes.join().unwrap(), wb.join().unwrap(), defects)
+    });
 
     let mut bad: Option<Vec<(u16, u16)>> = None;
-    for (f, img) in frames.iter().zip(&images) {
-        let skip = if f.pan == pan { Some(focus) } else { None };
+    for (f, defects) in frames.iter().zip(&defects) {
         let (cx, cy) = ((f.pan.0 + 7) & !7, f.pan.1 & !1);
-        let found: Vec<_> = find_bad_pixels(img, skip, dual_iso.is_some(), frames.len() >= 3)
+        let found: Vec<_> = defects
             .iter()
             .map(|&i| ((i % img.w) as u16 + cx, (i / img.w) as u16 + cy))
             .collect();
@@ -181,7 +195,7 @@ pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, 
         stripes_needed,
         bad_pixels: bad.unwrap_or_default(),
         dual_iso,
-        auto_wb: auto_wb(m, img, dual_iso),
+        auto_wb,
     })
 }
 
@@ -239,6 +253,20 @@ fn stripes(img: &Image) -> ([f32; 8], bool) {
 /// `confirmed` means other frames will be checked too, which allows a finer net:
 /// a single frame can't tell a mild defect from a small light.
 fn find_bad_pixels(img: &Image, skip: Option<&Mask>, dual_iso: bool, confirmed: bool) -> Vec<usize> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let rows: Vec<usize> = (6..img.h.saturating_sub(6)).collect();
+    let out = std::thread::scope(|s| {
+        let jobs: Vec<_> = rows
+            .chunks(rows.len().div_ceil(threads).max(1))
+            .map(|r| s.spawn(move || bad_pixels_in(img, r[0]..r[0] + r.len(), skip, dual_iso, confirmed)))
+            .collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect::<Vec<_>>()
+    });
+    // A flood of hits means a wrong black level or pure noise, not defects.
+    if out.len() > img.px.len() / 200 { vec![] } else { out }
+}
+
+fn bad_pixels_in(img: &Image, rows: std::ops::Range<usize>, skip: Option<&Mask>, dual_iso: bool, confirmed: bool) -> Vec<usize> {
     // Fixed guess of 12 levels of dark noise, as in MLVApp.
     const DARK: i32 = 12 * 8;
     let (w, mut out) = (img.w as isize, vec![]);
@@ -248,7 +276,7 @@ fn find_bad_pixels(img: &Image, skip: Option<&Mask>, dual_iso: bool, confirmed: 
     } else {
         &[-2 * w - 2, -2 * w, -2 * w + 2, -2, 2, 2 * w - 2, 2 * w, 2 * w + 2]
     };
-    for y in 6..img.h.saturating_sub(6) {
+    for y in rows {
         for x in 6..img.w.saturating_sub(6) {
             let i = y * img.w + x;
             let p = img.px[i];
@@ -287,8 +315,7 @@ fn find_bad_pixels(img: &Image, skip: Option<&Mask>, dual_iso: bool, confirmed: 
             }
         }
     }
-    // A flood of hits means a wrong black level or pure noise, not defects.
-    if out.len() > img.px.len() / 200 { vec![] } else { out }
+    out
 }
 
 /// Typical green above black, for each row mod 4. Cheap enough to run on every
