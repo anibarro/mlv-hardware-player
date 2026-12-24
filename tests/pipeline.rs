@@ -195,8 +195,53 @@ fn dual_iso_is_merged() {
     println!("dual ISO: {off:.1} -> {on:.1} dB");
     assert!(on > 41.5 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
     assert!(dir.clip(&Spec { noise: 6.0, ..plain() }).analysis.dual_iso.is_none());
-    let late = dir.clip(&Spec { single_iso: 1, frames: 9, ..s });
-    assert!((late.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.03);
+}
+
+#[test]
+fn frames_before_dual_iso_starts() {
+    let dir = Temp::new("late");
+    let s = Spec { dual_iso: 8.0, noise: 6.0, frames: 9, camera: 0x8000_0285, ..plain() };
+    // A usable frame with one exposure, which has nothing to merge.
+    let clip = dir.clip(&Spec { single_iso: 1, ..s.clone() });
+    assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.03);
+    assert_eq!(clip.analysis.first_settled, 0);
+    let single = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 0), &truth(&Spec { dual_iso: 1.0, ..s.clone() }, &clip, 0));
+    println!("one exposure: {single:.1} dB");
+    assert!(single > 39.0, "{single:.1} dB");
+    // Two frames with other levels, as in a clip from an EOS M.
+    let clip = dir.clip(&Spec { late_start: true, range: 793, noise: 0.5, ..s });
+    assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.05);
+    assert_eq!(clip.analysis.first_settled, 2);
+    let look = linear(&clip);
+    let good = render(&clip, &Fixes::default(), &look, 2);
+    for early in 0..2 {
+        assert_eq!(clip.decode(early).unwrap().index, early);
+        assert!(render(&clip, &Fixes::default(), &look, early) == good);
+    }
+}
+
+#[test]
+fn the_sun_is_white_in_dual_iso() {
+    let dir = Temp::new("sun");
+    let s = Spec { dual_iso: 8.0, noise: 6.0, camera: 0x8000_0285, sun: true, ..plain() };
+    let clip = dir.clip(&s);
+    assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.03);
+    let (cx, cy, r) = synth::sun(&s);
+    let picture = render(&clip, &Fixes::default(), &clip.default_look(), 1);
+    let small = thumbnail::render(&clip, 1, 320).unwrap();
+    for (name, rgba, w, size) in [("picture", &picture, s.width, 1.0), ("thumbnail", &small.rgba, small.width, small.width as f32 / s.width as f32)] {
+        let (mut darkest, mut colour) = (255, 0);
+        for (i, px) in rgba.chunks_exact(4).enumerate() {
+            let (x, y) = ((i as u32 % w) as f32 / size, (i as u32 / w) as f32 / size);
+            if (x - cx).hypot(y - cy) < 0.8 * r {
+                let (low, high) = (px[..3].iter().min().unwrap(), px[..3].iter().max().unwrap());
+                darkest = darkest.min(*low);
+                colour = colour.max(high - low);
+            }
+        }
+        println!("{name}: darkest {darkest}, colour {colour}");
+        assert!(darkest > 240 && colour <= 4, "{name}: darkest {darkest}, colour {colour}");
+    }
 }
 
 #[test]

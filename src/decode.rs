@@ -17,6 +17,8 @@ pub struct Frame {
     pub pan: (u16, u16),
     /// First of the two dark rows in each group of four, for dual ISO clips.
     pub dark_row: Option<u32>,
+    /// Recorded with one exposure, although the clip is dual ISO.
+    pub single_iso: bool,
 }
 
 impl Frame {
@@ -111,7 +113,7 @@ pub fn decode_frame(m: &Mlv, index: usize) -> Result<Frame, String> {
         samples = Samples::Unpacked(px);
         bits = 16;
     }
-    Ok(Frame { index, samples, bits, pan: f.pan, dark_row: None })
+    Ok(Frame { index, samples, bits, pan: f.pan, dark_row: None, single_iso: false })
 }
 
 /// A dark frame ready to subtract: 14-bit scale, relative to its black level.

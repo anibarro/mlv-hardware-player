@@ -355,7 +355,8 @@ impl Gpu {
         }
 
         let a = &clip.analysis;
-        let dual = a.dual_iso.filter(|_| on && fixes.dual_iso != Auto::Off);
+        let recorded_dual = a.dual_iso.filter(|_| !frame.single_iso);
+        let dual = recorded_dual.filter(|_| on && fixes.dual_iso != Auto::Off);
         let stripes = on
             && match fixes.stripes {
                 Auto::Off => false,
@@ -371,7 +372,7 @@ impl Gpu {
             flags: if on && fixes.dark_frame && im.dark.is_some() { DARK_FRAME } else { 0 }
                 | if stripes { STRIPES } else { 0 }
                 // Also set when the merge is off, because pixel repair depends on it.
-                | if a.dual_iso.is_some() { DUAL_ISO } else { 0 },
+                | if recorded_dual.is_some() { DUAL_ISO } else { 0 },
             scale: k,
             black: clip.mlv.black as f32,
             white: (clip.mlv.white - clip.mlv.black) as f32 * k,
@@ -416,7 +417,7 @@ impl Gpu {
                 cur = 1 - cur;
             }
             // Row statistics are meaningless while two exposures alternate.
-            if on && fixes.pattern_noise && a.dual_iso.is_none() {
+            if on && fixes.pattern_noise && recorded_dual.is_none() {
                 let off = im.offsets.as_entire_binding();
                 run(&p.noise_columns, (w.div_ceil(64), 1), &[(4, off.clone()), (6, tex(&im.raw[cur]))]);
                 run(&p.noise_rows, (h.div_ceil(64), 1), &[(4, off.clone()), (6, tex(&im.raw[cur]))]);

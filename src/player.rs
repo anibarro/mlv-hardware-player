@@ -1,6 +1,6 @@
 //! An opened clip, and the threads that decode it ahead of playback.
 
-use crate::analysis::{self, Analysis, DualIso};
+use crate::analysis::{self, Analysis};
 use crate::camera::Camera;
 use crate::decode::{self, Frame};
 use crate::focus::{self, Mask};
@@ -27,7 +27,8 @@ impl Clip {
     }
 
     pub fn from_mlv(mut mlv: Mlv) -> Result<Clip, String> {
-        if let Some(white) = analysis::white_level(&mlv) {
+        let first = analysis::first_settled(&mlv);
+        if let Some(white) = analysis::white_level(&mlv, first) {
             mlv.white = white;
         }
         let model = mlv.meta.camera_model;
@@ -42,7 +43,7 @@ impl Clip {
         if let Some((px, _)) = &focus {
             mask.add_sensor(px, mlv.frames[0].pan, mlv.width, mlv.height);
         }
-        let analysis = analysis::analyse(&mlv, &mask)?;
+        let analysis = analysis::analyse(&mlv, first, &mask)?;
         let camera = Camera::find(model);
         let as_shot = mlv.wb.as_ref().and_then(|w| color::as_shot(camera, w, analysis.auto_wb));
         let dark = if mlv.dark.is_some() { decode::dark_frame(&mlv, &mlv).ok() } else { None };
@@ -85,16 +86,16 @@ impl Clip {
     }
 
     pub fn decode(&self, index: usize) -> Result<Frame, String> {
-        decode(&self.mlv, self.analysis.dual_iso, index)
+        let m = &self.mlv;
+        // The first good frame stands in for unusable ones before it.
+        let mut f = decode::decode_frame(m, index.max(self.analysis.first_settled))?;
+        f.index = index;
+        if self.analysis.dual_iso.is_some() {
+            f.dark_row = analysis::dark_row(m, &f, 1.25);
+            f.single_iso = f.dark_row.is_none() && analysis::is_single_iso(m, &f);
+        }
+        Ok(f)
     }
-}
-
-fn decode(m: &Mlv, dual: Option<DualIso>, index: usize) -> Result<Frame, String> {
-    let mut f = decode::decode_frame(m, index)?;
-    if dual.is_some() {
-        f.dark_row = analysis::dark_row(m, &f, 1.25);
-    }
-    Ok(f)
 }
 
 /// Playback position driven by the system clock. Units are frame periods.

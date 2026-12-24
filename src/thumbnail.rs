@@ -21,13 +21,13 @@ pub fn best_frame(clip: &Clip) -> usize {
 pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> {
     let (w, h) = (clip.mlv.width as usize, clip.mlv.height as usize);
     let (dw, dh) = clip.display_size();
-    let dual = clip.analysis.dual_iso;
+    let f = clip.decode(index)?;
+    let dual = clip.analysis.dual_iso.filter(|_| !f.single_iso);
     // Dual ISO frames give one colour cell for every four rows.
     let rows = if dual.is_some() { 4.0 } else { 2.0 };
     let k = (max as f32 / dw.max(dh)).min(w as f32 / 2.0 / dw).min(h as f32 / rows / dh);
     let (tw, th) = (((dw * k) as usize).max(1), ((dh * k) as usize).max(1));
 
-    let f = clip.decode(index)?;
     let raw = f.to_u16(w * h);
     let mask = clip.mask(f.pan, true, true);
     let scale = clip.mlv.scale14();
@@ -74,8 +74,10 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
                     last[c] = cell[c].0 / cell[c].1 as f32;
                 }
             }
+            // All colours alike is the sun, see `sun` in raw.wgsl.
+            let blown = dual.is_some() && last.iter().all(|&v| v > 0.74);
             let sum = &mut sums[row + x * tw / w];
-            sum.0.iter_mut().zip(develop.balance(last)).for_each(|(s, v)| *s += v);
+            sum.0.iter_mut().zip(develop.balance(if blown { [1.0; 3] } else { last })).for_each(|(s, v)| *s += v);
             sum.1 += 1;
         }
     }

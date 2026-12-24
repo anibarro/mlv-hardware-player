@@ -221,6 +221,24 @@ fn across(q: vec2i) -> vec2f {
     return vec2f(mix(guess, 0.5 * (c.x + c.y), upright), top);
 }
 
+// How sure it is that light far beyond clipping falls on a pixel. Canon sensors
+// read the sun as darker than white then: around 0.85, in all colours alike. No
+// real colour looks like that, as sensors see far more green than red or blue.
+fn sun(q: vec2i) -> f32 {
+    let phase = (q.y - p.dark_row + 4) & 3;
+    // The nearest pair of low ISO rows.
+    var y = q.y - phase;
+    if phase == 2 { y = q.y - 2; }
+    if phase == 3 { y = q.y + 1; }
+    if y < 0 { y += 4; }
+    if y + 1 >= p.size.y { y -= 4; }
+    var low = p.white;
+    for (var i = -1; i <= 1; i++) {
+        low = min(low, min(at(vec2i(q.x + i, y)), at(vec2i(q.x + i, y + 1))));
+    }
+    return smoothstep(0.70, 0.78, low / p.white);
+}
+
 // Rows alternate in pairs between a low and a high ISO. Everything is brought
 // to the low ISO's scale. Shadows come from the clean high ISO rows, highlights
 // from the low ISO rows, and midtones keep every row for full resolution.
@@ -232,13 +250,14 @@ fn dual_iso(@builtin(global_invocation_id) id: vec3u) {
     // Neighbouring colours are treated alike, or the change would show as colour.
     let top = max(v, max(at(q - vec2i(1, 0)), at(q + vec2i(1, 0))));
     let other = across(q);
+    let blown = sun(q);
     if ((q.y - p.dark_row + 4) & 3) >= 2 {
         let clipped = smoothstep(0.80, 0.95, top / p.white);
-        put(q, mix((v - p.diso_offset) / p.diso_gain, other.x, clipped));
+        put(q, mix(mix((v - p.diso_offset) / p.diso_gain, other.x, clipped), p.white, blown));
     } else {
         let clean = 1.0 - smoothstep(0.1, 0.5, top * p.diso_gain / p.white);
         let usable = 1.0 - smoothstep(0.80, 0.95, other.y / p.white);
-        put(q, mix(v, (other.x - p.diso_offset) / p.diso_gain, clean * usable));
+        put(q, mix(mix(v, (other.x - p.diso_offset) / p.diso_gain, clean * usable), p.white, blown));
     }
 }
 
