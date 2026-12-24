@@ -179,6 +179,66 @@ fn noise_apply(@builtin(global_invocation_id) id: vec3u) {
 
 // ------------------------------------------------------------------ dual ISO
 
+// What the rows of the other exposure say about a pixel, and the highest value
+// that went into it. The nearest of them is one row away and has green at or
+// beside every pixel. Red and blue follow green, or thin edges get coloured.
+fn across(q: vec2i) -> vec2f {
+    let phase = (q.y - p.dark_row + 4) & 3;
+    let near = select(1, -1, (phase & 1) == 0);
+    // Mirroring at the border would land on a row of the same exposure.
+    let first = q.y < 2;
+    let last = q.y + 2 >= p.size.y;
+    let k = q + vec2i(0, select(-2, 2, first));
+    let f = q + vec2i(0, select(2, -2, last));
+    let c = vec2f(at(k), at(f));
+    let n = q + vec2i(0, near);
+    if first || last || !inside(n) { return vec2f(0.5 * (c.x + c.y), max(c.x, c.y)); }
+    let side = vec2i(1, 0);
+    let gk = vec2f(at(k - side), at(k + side));
+    let gf = vec2f(at(f - side), at(f + side));
+    let gn = vec2f(at(n - side), at(n + side));
+    // Along an upright edge, the pixels above and below in the same colour are
+    // the better guess.
+    let level = abs(gk.x - gk.y) + abs(gf.x - gf.y) + abs(gn.x - gn.y)
+        + abs(c.x - 0.5 * (at(k - 2 * side) + at(k + 2 * side))) + abs(c.y - 0.5 * (at(f - 2 * side) + at(f + 2 * side)));
+    let plumb = 2.0 * abs(c.x - c.y) + abs(gk.x - gf.x) + abs(gk.y - gf.y);
+    let e = 0.004 * p.white;
+    let upright = level * level / (level * level + plumb * plumb + e * e);
+    // Green comes from the rows one and two away, on opposite sides.
+    var guess: f32;
+    var top = max(max(max(gk.x, gk.y), max(gf.x, gf.y)), max(c.x, c.y));
+    if ((q.x + q.y) & 1) == 1 {
+        guess = mix(0.5 * (gn.x + gn.y), select(c.x, c.y, near < 0), 1.0 / 3.0);
+        top = max(top, max(gn.x, gn.y));
+    } else {
+        let g = at(n);
+        let far = 0.5 * select(gk.x + gk.y, gf.x + gf.y, near < 0);
+        // The offset keeps the ratio sane in the noise.
+        let ratio = max(c.x + c.y + 2.0 * e, e) / max(0.5 * (gk.x + gk.y + gf.x + gf.y) + 2.0 * e, e);
+        guess = (mix(g, far, 1.0 / 3.0) + e) * ratio - e;
+        top = max(top, g);
+    }
+    return vec2f(mix(guess, 0.5 * (c.x + c.y), upright), top);
+}
+
+// How sure it is that light far beyond clipping falls on a pixel. Canon sensors
+// read the sun as darker than white then: around 0.85, in all colours alike. No
+// real colour looks like that, as sensors see far more green than red or blue.
+fn sun(q: vec2i) -> f32 {
+    let phase = (q.y - p.dark_row + 4) & 3;
+    // The nearest pair of low ISO rows.
+    var y = q.y - phase;
+    if phase == 2 { y = q.y - 2; }
+    if phase == 3 { y = q.y + 1; }
+    if y < 0 { y += 4; }
+    if y + 1 >= p.size.y { y -= 4; }
+    var low = p.white;
+    for (var i = -1; i <= 1; i++) {
+        low = min(low, min(at(vec2i(q.x + i, y)), at(vec2i(q.x + i, y + 1))));
+    }
+    return smoothstep(0.70, 0.78, low / p.white);
+}
+
 // Rows alternate in pairs between a low and a high ISO. Everything is brought
 // to the low ISO's scale. Shadows come from the clean high ISO rows, highlights
 // from the low ISO rows, and midtones keep every row for full resolution.
@@ -187,19 +247,17 @@ fn dual_iso(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
     if !inside(q) { return; }
     let v = textureLoad(src, q, 0).r;
-    // Mirroring at the border would land on a row of the same exposure.
-    let first = q.y < 2;
-    let last = q.y + 2 >= p.size.y;
-    let up = at(q + vec2i(0, select(-2, 2, first)));
-    let down = at(q + vec2i(0, select(2, -2, last)));
-    let other = 0.5 * (up + down);
+    // Neighbouring colours are treated alike, or the change would show as colour.
+    let top = max(v, max(at(q - vec2i(1, 0)), at(q + vec2i(1, 0))));
+    let other = across(q);
+    let blown = sun(q);
     if ((q.y - p.dark_row + 4) & 3) >= 2 {
-        let clipped = smoothstep(0.80, 0.95, v / p.white);
-        put(q, mix((v - p.diso_offset) / p.diso_gain, other, clipped));
+        let clipped = smoothstep(0.80, 0.95, top / p.white);
+        put(q, mix(mix((v - p.diso_offset) / p.diso_gain, other.x, clipped), p.white, blown));
     } else {
-        let clean = 1.0 - smoothstep(0.1, 0.5, v * p.diso_gain / p.white);
-        let usable = 1.0 - smoothstep(0.80, 0.95, max(up, down) / p.white);
-        put(q, mix(v, (other - p.diso_offset) / p.diso_gain, clean * usable));
+        let clean = 1.0 - smoothstep(0.1, 0.5, top * p.diso_gain / p.white);
+        let usable = 1.0 - smoothstep(0.80, 0.95, other.y / p.white);
+        put(q, mix(mix(v, (other.x - p.diso_offset) / p.diso_gain, clean * usable), p.white, blown));
     }
 }
 

@@ -32,7 +32,23 @@ fn vs(@builtin(vertex_index) i: u32) -> Vary {
     return Vary(vec4f(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0), v.uv_origin + c * v.uv_size);
 }
 
-fn tap(uv: vec2f) -> vec3f { return textureSampleLevel(frame, smp, uv, 0.0).rgb; }
+fn balance(raw: vec3f) -> vec3f {
+    let g = v.gains.rgb;
+    let c = raw * g;
+    // The smallest gain is 1, so clipping there keeps blown areas white.
+    if v.rebuild == 0u { return min(c, vec3f(1.0)); }
+    // Otherwise guess clipped channels from the ones that still have detail,
+    // and fade to white where nothing is left.
+    let clip = smoothstep(vec3f(0.90), vec3f(0.99), raw);
+    let others = 0.5 * (c.gbr + c.brg);
+    let guess = mix(c, max(c, others), clip);
+    let gone = min(clip.r, min(clip.g, clip.b));
+    return mix(guess, vec3f(max(g.r, max(g.g, g.b))), gone);
+}
+
+// White balance comes before scaling: blown highlights can only be told apart
+// while they aren't mixed with their surroundings yet.
+fn tap(uv: vec2f) -> vec3f { return balance(textureSampleLevel(frame, smp, uv, 0.0).rgb); }
 
 // Catmull-Rom from nine bilinear reads.
 fn bicubic(uv: vec2f) -> vec3f {
@@ -68,20 +84,6 @@ fn resample(uv: vec2f) -> vec3f {
 
 fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 
-fn balance(raw: vec3f) -> vec3f {
-    let g = v.gains.rgb;
-    let c = raw * g;
-    // The smallest gain is 1, so clipping there keeps blown areas white.
-    if v.rebuild == 0u { return min(c, vec3f(1.0)); }
-    // Otherwise guess clipped channels from the ones that still have detail,
-    // and fade to white where nothing is left.
-    let clip = smoothstep(vec3f(0.90), vec3f(0.99), raw);
-    let others = 0.5 * (c.gbr + c.brg);
-    let guess = mix(c, max(c, others), clip);
-    let gone = min(clip.r, min(clip.g, clip.b));
-    return mix(guess, vec3f(max(g.r, max(g.g, g.b))), gone);
-}
-
 // Straight up to one half, then rolls off smoothly.
 fn shoulder(x: f32) -> f32 {
     return select(x, 1.0 - 0.5 * exp(1.0 - 2.0 * x), x > 0.5);
@@ -116,16 +118,15 @@ fn encode(lin: vec3f) -> vec3f {
 
 @fragment
 fn fs(in: Vary) -> @location(0) vec4f {
-    var raw = resample(in.uv);
+    var c = resample(in.uv);
     if v.sharpen > 0.0 {
         // Unsharp mask at the scale of whichever pixels are larger.
         let d = max(v.ratio, vec2f(1.0)) / v.size;
         let blur = 0.25 * (tap(in.uv + vec2f(d.x, 0.0)) + tap(in.uv - vec2f(d.x, 0.0))
             + tap(in.uv + vec2f(0.0, d.y)) + tap(in.uv - vec2f(0.0, d.y)));
-        let amount = v.sharpen * (raw.g - blur.g);
-        raw = max(raw + amount * raw / max(raw.g, 0.02), vec3f(0.0));
+        let amount = v.sharpen * (c.g - blur.g);
+        c = max(c + amount * c / max(c.g, 0.02), vec3f(0.0));
     }
-    let c = balance(raw);
     var lin = vec3f(dot(v.m0.rgb, c), dot(v.m1.rgb, c), dot(v.m2.rgb, c)) * v.exposure;
     lin = max(mix(vec3f(luma(lin)), lin, v.saturation), vec3f(0.0));
     var o = encode(lin);

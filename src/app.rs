@@ -7,7 +7,8 @@ use crate::lut::{self, Lut};
 use crate::player::{Clip, Clock, Decoder};
 use crate::settings::{Auto, Curve, Demosaic, Fixes, Look};
 use crate::focus;
-use eframe::egui::{self, Align2, Color32, Key, Pos2, Rect, Sense, Vec2, ViewportCommand, vec2};
+use crate::ui::{self, icon};
+use eframe::egui::{self, Align, Align2, Color32, Key, Layout, Pos2, Rect, RichText, Sense, UiBuilder, Vec2, ViewportCommand, vec2};
 use eframe::{egui_wgpu, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -33,14 +34,43 @@ pub fn run(file: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MLV Player")
+            .with_icon(window_icon())
             .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([480.0, 320.0])
+            .with_min_inner_size([640.0, 400.0])
             .with_drag_and_drop(true),
         wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
         ..Default::default()
     };
-    eframe::run_native("mlv-player", options, Box::new(|cc| Ok(Box::new(App::new(cc, file)?))))
-        .map_err(|e| format!("Couldn't start the player: {e}"))
+    start(options, Box::new(|cc| Ok(Box::new(App::new(cc, file)?)))).map_err(|e| format!("Couldn't start the player: {e}"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Result {
+    eframe::run_native("mlv-player", options, app)
+}
+
+#[cfg(target_os = "macos")]
+fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Result {
+    let events = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    crate::mac::accept_files();
+    crate::mac::start_addons();
+    let mut app = eframe::create_native("mlv-player", options, app, &events);
+    Ok(events.run_app(&mut app)?)
+}
+
+fn window_icon() -> egui::IconData {
+    // The Dock shows the one of the app bundle.
+    if cfg!(target_os = "macos") { egui::IconData::default() } else { icon_data() }
+}
+
+fn icon_data() -> egui::IconData {
+    let mut png = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png")))
+        .read_info()
+        .expect("built-in icon");
+    let (width, height) = png.info().size();
+    let mut rgba = vec![0; width as usize * height as usize * 4];
+    png.next_frame(&mut rgba).expect("built-in icon");
+    egui::IconData { rgba, width, height }
 }
 
 pub fn save_png(path: &Path, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
@@ -105,7 +135,7 @@ fn facts(c: &Clip) -> Vec<(&'static str, String)> {
     v.push(("Length", format!("{} at {:.3} fps, {} frames{dropped}", time_text(m.duration_slots() as f64 / m.fps), m.fps, m.frames.len())));
     let (kelvin, tint) = c.white_balance();
     let source = if c.as_shot.is_some() { "from the camera" } else { "estimated" };
-    v.push(("White bal.", format!("{kelvin:.0} K, tint {tint:+.0}, {source}")));
+    v.push(("White balance", format!("{kelvin:.0} K, tint {tint:+.0}, {source}")));
     v.push(("Sound", m.audio.map_or("none".into(), |a| format!("{} Hz, {} channels", a.rate, a.channels))));
     let focus = match &c.focus {
         Some((_, focus::Source::File)) => "custom map file",
@@ -184,17 +214,27 @@ struct App {
     centre: Vec2,
     message: Option<(String, Instant)>,
     last_input: Instant,
+    /// Where the controls were drawn last.
+    bar: Rect,
+    logo: egui::TextureHandle,
 }
 
 const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
-const ICON: Vec2 = vec2(28.0, 22.0);
+const ICON: Vec2 = vec2(34.0, 34.0);
+const PLAY: f32 = 42.0;
+/// Height of the row of buttons, and what the controls keep clear around them.
+const ROW: f32 = 44.0;
+const BAR_PADDING: Vec2 = vec2(14.0, 8.0);
 const FADE_AFTER: Duration = Duration::from_millis(2500);
 
 impl App {
     fn new(cc: &eframe::CreationContext, file: Option<PathBuf>) -> Result<App, String> {
         let rs = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
         let info = rs.adapter.get_info();
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        ui::apply(&cc.egui_ctx);
+        let logo = icon_data();
+        let logo = egui::ColorImage::from_rgba_unmultiplied([logo.width as usize, logo.height as usize], &logo.rgba);
+        let smooth = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
         let (tx, rx) = channel();
         let audio = Audio::new().inspect_err(|e| log::warn!("sound is off: {e}")).ok();
         let mut app = App {
@@ -220,6 +260,8 @@ impl App {
             centre: vec2(0.5, 0.5),
             message: None,
             last_input: Instant::now(),
+            bar: Rect::NOTHING,
+            logo: cc.egui_ctx.load_texture("logo", logo, smooth),
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, f);
@@ -517,10 +559,9 @@ impl App {
         if pressed(Key::Z) {
             self.zoom = if self.zoom == 0.0 { 1.0 } else { 0.0 };
         }
-        let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if pressed(Key::F) || pressed(Key::F11) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
-        } else if full && pressed(Key::Escape) {
+            self.toggle_full_screen(ctx);
+        } else if full_screen(ctx) && pressed(Key::Escape) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
     }
@@ -587,10 +628,11 @@ impl App {
         let (w, h) = l.clip.display_size();
         let fit = (area.width() * ppp / w).min(area.height() * ppp / h);
 
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        // The wheel, or two fingers spread on a touchpad.
+        let by = ui.input(|i| (i.smooth_scroll_delta.y * 0.004).exp() * i.zoom_delta());
         let mut scale = if self.zoom > 0.0 { self.zoom } else { fit };
-        if let (Some(at), true) = (r.hover_pos(), scroll != 0.0) {
-            let new = (scale * (scroll * 0.004).exp()).clamp(fit.min(1.0), 16.0);
+        if let (Some(at), true) = (r.hover_pos(), by != 1.0) {
+            let new = (scale * by).clamp(fit.min(1.0), 16.0);
             // Keep the point under the cursor where it is.
             let off = (at - area.center()) * ppp / vec2(w, h);
             self.centre += off / scale - off / new;
@@ -606,8 +648,7 @@ impl App {
             self.centre[i] = if half[i] >= 0.5 { 0.5 } else { self.centre[i].clamp(half[i], 1.0 - half[i]) };
         }
         if r.double_clicked() {
-            let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!full));
+            self.toggle_full_screen(ui.ctx());
         } else if r.clicked() {
             self.toggle_play();
         }
@@ -636,259 +677,401 @@ impl App {
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(vis, paint));
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        if self.loaded.is_some() {
-            self.timeline(ui);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Open").on_hover_text("Open a clip (O)").clicked() {
-                self.pick(&ctx, Pick::Clip);
-            }
-            let Some(l) = &self.loaded else { return };
-            let (playing, speed) = (l.clock.playing(), l.clock.speed);
-            if icon_button(ui, Icon::Previous, "Previous clip (Page Up)", false, ICON).clicked() {
-                self.neighbour(&ctx, -1);
-            }
-            if icon_button(ui, Icon::StepBack, "Back one frame (Left)", false, ICON).clicked() {
-                self.step(-1);
-            }
-            let icon = if playing { Icon::Pause } else { Icon::Play };
-            if icon_button(ui, icon, "Play or pause (Space)", false, vec2(40.0, 26.0)).clicked() {
-                self.toggle_play();
-            }
-            if icon_button(ui, Icon::StepForward, "Forward one frame (Right)", false, ICON).clicked() {
-                self.step(1);
-            }
-            if icon_button(ui, Icon::Next, "Next clip (Page Down)", false, ICON).clicked() {
-                self.neighbour(&ctx, 1);
-            }
-            if icon_button(ui, Icon::Repeat, "Repeat", self.looping, ICON).clicked() {
-                self.looping = !self.looping;
-            }
-            let Some(l) = &mut self.loaded else { return };
-            let m = &l.clip.mlv;
-            let now = l.clock.now().min(m.duration_slots() as f64 - 1.0);
-            ui.monospace(format!("{} / {}", time_text(now / m.fps), time_text(m.duration_slots() as f64 / m.fps)));
-            ui.weak(format!("frame {}", now as u32 + 1));
+    fn toggle_full_screen(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full_screen(ctx)));
+    }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, Icon::FullScreen, "Full screen (F)", false, ICON).clicked() {
-                    let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
-                }
-                ui.toggle_value(&mut self.panel, "Adjust").on_hover_text("Fixes, colour and exposure (A)");
-                ui.toggle_value(&mut self.details, "Info").on_hover_text("Clip details (I)");
-                egui::ComboBox::from_id_salt("speed").width(56.0).selected_text(format!("{speed}x")).show_ui(ui, |ui| {
-                    for s in SPEEDS {
-                        if ui.selectable_label(s == speed, format!("{s}x")).clicked()
-                            && let Some(l) = &mut self.loaded
-                        {
-                            l.clock.set_speed(s);
-                        }
-                    }
-                });
-                if self.audio.is_some() && self.loaded.as_ref().is_some_and(|l| l.clip.mlv.audio.is_some()) {
-                    ui.spacing_mut().slider_width = 70.0;
-                    if ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false)).changed() {
-                        self.muted = false;
-                    }
-                    let icon = if self.muted { Icon::Muted } else { Icon::Sound };
-                    if icon_button(ui, icon, "Mute (M)", false, ICON).clicked() {
-                        self.muted = !self.muted;
-                    }
-                }
+    /// Whether the controls are wanted now. They get out of the way of a
+    /// playing clip, and of a paused one once the pointer has left the window.
+    fn wants_controls(&self, ctx: &egui::Context) -> bool {
+        let Some(l) = &self.loaded else { return false };
+        let (pointer, down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+        let busy = down || egui::Popup::is_any_open(ctx) || pointer.is_some_and(|p| self.bar.contains(p));
+        let left = FADE_AFTER.saturating_sub(self.last_input.elapsed());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+        }
+        busy || !left.is_zero() || (!l.clock.playing() && pointer.is_some())
+    }
+
+    /// The controls float over the lower edge of the picture.
+    fn controls(&mut self, ui: &mut egui::Ui, area: Rect, opacity: f32) {
+        let width = (area.width() - 32.0).min(860.0);
+        let height = 24.0 + ROW + 2.0 * BAR_PADDING.y;
+        self.bar = Rect::from_min_size(Pos2::new(area.center().x - width * 0.5, area.bottom() - 16.0 - height), vec2(width, height));
+        egui::Area::new(egui::Id::unique("controls")).fixed_pos(self.bar.min).constrain(false).fade_in(false).show(ui.ctx(), |ui| {
+            ui.set_opacity(opacity);
+            // Clicks between the buttons must not reach the picture.
+            ui.interact(self.bar, ui.scope_id().with("background"), Sense::click_and_drag());
+            ui::floating().inner_margin(egui::Margin::symmetric(BAR_PADDING.x as i8, BAR_PADDING.y as i8)).show(ui, |ui| {
+                let inner = self.bar.shrink2(BAR_PADDING);
+                ui.set_width(inner.width());
+                ui.set_height(inner.height());
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                let (top, row) = inner.split_top_bottom_at_y(inner.top() + 24.0);
+                self.timeline(ui, top);
+                self.buttons(ui, row.translate(vec2(0.0, 2.0)));
             });
         });
     }
 
-    fn timeline(&mut self, ui: &mut egui::Ui) {
+    fn buttons(&mut self, ui: &mut egui::Ui, row: Rect) {
+        let ctx = ui.ctx().clone();
+        let Some(l) = &self.loaded else { return };
+        let (playing, speed) = (l.clock.playing(), l.clock.speed);
+        let frame = (l.clock.now() as u32 + 1).min(l.clip.mlv.duration_slots());
+        // In a narrow window the less needed ones make room; their keys still work.
+        let (all, skips, volume, count) = (row.width() > 370.0, row.width() > 540.0, row.width() > 620.0, row.width() > 700.0);
+        let left_to_right = Layout::left_to_right(Align::Center);
+
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(left_to_right), |ui| {
+            if ui::icon_button(ui, icon::OPEN, "Open a clip (O)", false, ICON).clicked() {
+                self.pick(&ctx, Pick::Clip);
+            }
+            if all && ui::icon_button(ui, icon::REPEAT, "Repeat", self.looping, ICON).clicked() {
+                self.looping = !self.looping;
+            }
+            if self.audio.is_some() && self.loaded.as_ref().is_some_and(|l| l.clip.mlv.audio.is_some()) {
+                let icon = if self.muted { icon::MUTED } else { icon::SOUND };
+                if ui::icon_button(ui, icon, "Mute (M)", false, ICON).clicked() {
+                    self.muted = !self.muted;
+                }
+                if volume {
+                    let at = if self.muted { 0.0 } else { self.volume };
+                    if let (_, Some(v)) = ui::slider(ui, "Volume", 84.0, at, ui::Line::From(0.0)) {
+                        self.volume = v;
+                        self.muted = false;
+                    }
+                }
+            }
+        });
+
+        let width = if skips { PLAY + 4.0 * ICON.x + 4.0 * 6.0 } else { PLAY };
+        let middle = Rect::from_center_size(row.center(), vec2(width, row.height()));
+        ui.scope_builder(UiBuilder::new().max_rect(middle).layout(left_to_right), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if skips && ui::icon_button(ui, icon::PREVIOUS, "Previous clip (Page Up)", false, ICON).clicked() {
+                self.neighbour(&ctx, -1);
+            }
+            if skips && ui::icon_button(ui, icon::STEP_BACK, "Back one frame (Left)", false, ICON).clicked() {
+                self.step(-1);
+            }
+            if ui::play_button(ui, playing, PLAY).clicked() {
+                self.toggle_play();
+            }
+            if skips && ui::icon_button(ui, icon::STEP_FORWARD, "Forward one frame (Right)", false, ICON).clicked() {
+                self.step(1);
+            }
+            if skips && ui::icon_button(ui, icon::NEXT, "Next clip (Page Down)", false, ICON).clicked() {
+                self.neighbour(&ctx, 1);
+            }
+        });
+
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)), |ui| {
+            let full = full_screen(&ctx);
+            let icon = if full { icon::LEAVE_FULL_SCREEN } else { icon::FULL_SCREEN };
+            if ui::icon_button(ui, icon, "Full screen (F)", false, ICON).clicked() {
+                self.toggle_full_screen(&ctx);
+            }
+            if ui::icon_button(ui, icon::ADJUST, "Fixes, colour and exposure (A)", self.panel, ICON).clicked() {
+                self.panel = !self.panel;
+            }
+            if !all {
+                return;
+            }
+            if ui::icon_button(ui, icon::INFO, "Clip details (I)", self.details, ICON).clicked() {
+                self.details = !self.details;
+            }
+            let text = RichText::new(format!("{speed}x")).font(ui::semibold(13.0));
+            let r = ui.add(egui::Button::new(text).frame_when_inactive(false).corner_radius(9).min_size(vec2(46.0, ICON.y)));
+            let r = r.on_hover_text("Speed ([ and ])");
+            egui::Popup::menu(&r).align(egui::RectAlign::TOP).gap(42.0).show(|ui| {
+                ui.spacing_mut().button_padding.x = 10.0;
+                ui.set_width(64.0);
+                for s in SPEEDS {
+                    if ui.selectable_label(s == speed, format!("{s}x")).clicked()
+                        && let Some(l) = &mut self.loaded
+                    {
+                        l.clock.set_speed(s);
+                    }
+                }
+            });
+            if count {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Frame {frame}")).color(ui::DIM));
+            }
+        });
+    }
+
+    /// Time, position and length.
+    fn timeline(&mut self, ui: &mut egui::Ui, row: Rect) {
         let Some(l) = &mut self.loaded else { return };
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::click_and_drag());
-        let end = (l.clip.mlv.duration_slots() as f64 - 1.0).max(1.0);
+        let m = &l.clip.mlv;
+        let slots = m.duration_slots() as f64;
+        let font = egui::FontId::proportional(12.0);
+        let p = ui.painter().clone();
+        let now = l.clock.now();
+        let start = p.text(row.left_center(), Align2::LEFT_CENTER, time_text(now.min(slots - 1.0) / m.fps), font.clone(), ui::TEXT);
+        let length = p.text(row.right_center(), Align2::RIGHT_CENTER, time_text(slots / m.fps), font, ui::DIM);
+        let rect = Rect::from_x_y_ranges(start.right() + 12.0..=length.left() - 12.0, row.y_range());
+
+        let r = ui.interact(rect, ui.scope_id().with("timeline"), Sense::click_and_drag());
+        let end = (slots - 1.0).max(1.0);
+        r.widget_info(|| egui::WidgetInfo::slider(true, now, "Position"));
         if let (true, Some(p)) = (r.dragged() || r.clicked(), r.interact_pointer_pos()) {
             let at = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
             l.clock.seek((at * end).floor());
         }
-        let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), if r.hovered() { 6.0 } else { 4.0 }));
+        let hot = ui.ctx().animate_bool_with_time(r.id, r.hovered() || r.dragged(), 0.1);
+        let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0 + 2.0 * hot));
         let x = |slot: f64| bar.left() + bar.width() * (slot / end).min(1.0) as f32;
         let to = |x: f32| Rect::from_min_max(bar.min, Pos2::new(x, bar.max.y));
-        let (p, now) = (ui.painter(), l.clock.now());
-        p.rect_filled(bar, 2.0, Color32::from_white_alpha(40));
-        p.rect_filled(to(x(now + l.decoder.buffered() as f64)), 2.0, Color32::from_white_alpha(50));
-        p.rect_filled(to(x(now)), 2.0, ui.visuals().selection.bg_fill);
-        p.circle_filled(Pos2::new(x(now), bar.center().y), 6.0, Color32::WHITE);
+        let now = l.clock.now();
+        p.rect_filled(bar, 3.0, Color32::from_white_alpha(34));
+        p.rect_filled(to(x(now + l.decoder.buffered() as f64)), 3.0, Color32::from_white_alpha(44));
+        p.rect_filled(to(x(now)), 3.0, ui::ACCENT);
+        p.circle_filled(Pos2::new(x(now), bar.center().y), 5.5 + 1.5 * hot, Color32::WHITE);
     }
 
     fn adjust_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let clip = self.loaded.as_ref().map(|l| l.clip.clone());
-        let slider = |ui: &mut egui::Ui, name: &str, v: &mut f32, range, reset: f32| {
-            ui.label(name);
-            let r = ui.add(egui::Slider::new(v, range).max_decimals(2));
-            if r.double_clicked() {
-                *v = reset;
-            }
-            r.on_hover_text("Double-click to reset");
-            ui.end_row();
-        };
+        egui::Panel::bottom("adjust buttons").frame(egui::Frame::NONE.inner_margin(16)).show(ui, |ui| {
+            ui.columns(2, |c| {
+                let size = vec2(c[0].available_width(), 34.0);
+                if c[0].add_sized(size, egui::Button::new("Reset all")).clicked() {
+                    self.fixes = Fixes::default();
+                    self.look = clip.as_ref().map_or(Look::default(), |c| c.default_look());
+                }
+                let save = c[1].add_enabled_ui(clip.is_some(), |ui| ui.add_sized(size, egui::Button::new("Save picture…"))).inner;
+                if save.on_hover_text("Current frame as PNG (S)").clicked() {
+                    self.pick(&ctx, Pick::Snapshot);
+                }
+            });
+        });
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 14, bottom: 8 });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                frame.show(ui, |ui| {
+                    self.adjust_picture(ui, clip.as_deref());
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    self.adjust_fixes(ui, clip.as_deref());
+                });
+            });
+        });
+    }
 
-        ui.heading("Picture");
+    fn adjust_picture(&mut self, ui: &mut egui::Ui, clip: Option<&Clip>) {
+        let ctx = ui.ctx().clone();
+        let start = clip.map_or(Look::default(), |c| c.default_look());
         let l = &mut self.look;
-        egui::Grid::new("look").num_columns(2).show(ui, |ui| {
-            let start = clip.as_ref().map_or(Look::default(), |c| c.default_look());
-            slider(ui, "Exposure", &mut l.exposure, -4.0..=6.0, start.exposure);
-            slider(ui, "Contrast", &mut l.contrast, -0.5..=1.0, 0.0);
-            slider(ui, "Saturation", &mut l.saturation, 0.0..=2.0, 1.0);
-            slider(ui, "Sharpen", &mut l.sharpen, 0.0..=2.0, 0.0);
-            ui.label("Temperature");
-            if ui.add(egui::Slider::new(&mut l.kelvin, 2000.0..=12000.0).suffix(" K").max_decimals(0)).double_clicked() {
-                l.kelvin = start.kelvin;
+        let plain = |name, range, reset| ui::Value { name, range, reset, step: 0.01, suffix: "", colors: None };
+        ui.heading("Picture");
+        ui.add_space(2.0);
+        ui::value(ui, &mut l.exposure, plain("Exposure", -4.0..=6.0, start.exposure));
+        ui::value(ui, &mut l.contrast, plain("Contrast", -0.5..=1.0, 0.0));
+        ui::value(ui, &mut l.saturation, plain("Saturation", 0.0..=2.0, 1.0));
+        ui::value(ui, &mut l.sharpen, plain("Sharpen", 0.0..=2.0, 0.0));
+        // Which way the picture goes.
+        let warm = [Color32::from_rgb(82, 134, 214), Color32::from_gray(170), Color32::from_rgb(230, 160, 66)];
+        let tint = [Color32::from_rgb(88, 178, 104), Color32::from_gray(170), Color32::from_rgb(204, 98, 190)];
+        let kelvin = ui::Value { step: 10.0, suffix: " K", colors: Some(&warm), ..plain("Temperature", 2000.0..=12000.0, start.kelvin) };
+        ui::value(ui, &mut l.kelvin, kelvin);
+        ui::value(ui, &mut l.tint, ui::Value { step: 1.0, colors: Some(&tint), ..plain("Tint", -100.0..=100.0, start.tint) });
+        ui.horizontal(|ui| {
+            ui::label(ui, "White balance");
+            let Some(c) = clip else { return };
+            let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 28.0);
+            let camera = ui.add_enabled(c.as_shot.is_some(), egui::Button::new("Camera").min_size(size));
+            if camera.on_hover_text("As set on the camera").clicked() {
+                (l.kelvin, l.tint) = c.as_shot.unwrap();
             }
-            ui.end_row();
-            slider(ui, "Tint", &mut l.tint, -100.0..=100.0, start.tint);
-            ui.label("White balance");
+            if ui.add(egui::Button::new("Auto").min_size(size)).on_hover_text("Estimated from the picture").clicked() {
+                (l.kelvin, l.tint) = c.analysis.auto_wb;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui::label(ui, "Tone curve");
+            const CURVES: [(Curve, &str); 4] =
+                [(Curve::Standard, "Standard"), (Curve::Rec709, "Rec.709"), (Curve::Log, "Log (LogC3)"), (Curve::Linear, "Linear")];
+            let now = CURVES.iter().find(|c| c.0 == l.curve).map_or("", |c| c.1);
+            let width = ui.available_width();
+            egui::ComboBox::from_id_salt("curve").width(width).selected_text(now).show_ui(ui, |ui| {
+                for (v, name) in CURVES {
+                    ui.selectable_value(&mut l.curve, v, name);
+                }
+            });
+        });
+        ui::switch_row(ui, &mut l.rebuild_highlights, "Rebuild clipped highlights", "", |_| {});
+        let mut load = false;
+        let mut load_button = |ui: &mut egui::Ui| load = ui.button("Load…").clicked();
+        if let Some(lut) = &self.lut {
+            ui::switch_row(ui, &mut l.use_lut, "LUT", &lut.name, load_button);
+        } else {
             ui.horizontal(|ui| {
-                if let Some(c) = &clip {
-                    if ui.add_enabled(c.as_shot.is_some(), egui::Button::new("Camera")).on_hover_text("As set on the camera").clicked() {
-                        (l.kelvin, l.tint) = c.as_shot.unwrap();
-                    }
-                    if ui.button("Auto").on_hover_text("Estimated from the picture").clicked() {
-                        (l.kelvin, l.tint) = c.analysis.auto_wb;
-                    }
-                }
+                ui::label(ui, "LUT");
+                ui.with_layout(Layout::right_to_left(Align::Center), &mut load_button);
             });
-            ui.end_row();
-            ui.label("Tone curve");
-            egui::ComboBox::from_id_salt("curve")
-                .selected_text(match l.curve {
-                    Curve::Standard => "Standard",
-                    Curve::Rec709 => "Rec.709",
-                    Curve::Log => "Log (LogC3)",
-                    Curve::Linear => "Linear",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut l.curve, Curve::Standard, "Standard");
-                    ui.selectable_value(&mut l.curve, Curve::Rec709, "Rec.709");
-                    ui.selectable_value(&mut l.curve, Curve::Log, "Log (LogC3)");
-                    ui.selectable_value(&mut l.curve, Curve::Linear, "Linear");
-                });
-            ui.end_row();
-        });
-        ui.checkbox(&mut l.rebuild_highlights, "Rebuild clipped highlights");
-        ui.horizontal(|ui| {
-            if ui.button("Load LUT…").clicked() {
-                self.pick(&ctx, Pick::Lut);
-            }
-            if let Some(lut) = &self.lut {
-                ui.checkbox(&mut self.look.use_lut, &lut.name);
-            }
-        });
+        }
+        if load {
+            self.pick(&ctx, Pick::Lut);
+        }
+    }
 
-        ui.separator();
-        ui.heading("Sensor fixes");
-        ui.checkbox(&mut self.fixes.enabled, "Apply fixes").on_hover_text("Compare with and without (X)");
-        ui.add_enabled_ui(self.fixes.enabled, |ui| {
-            let f = &mut self.fixes;
-            let has = |on: bool, none: &'static str| if on { "" } else { none };
-            let focus = clip.as_ref().is_some_and(|c| c.focus.is_some());
-            ui.add_enabled(focus, egui::Checkbox::new(&mut f.focus_pixels, format!("Focus pixels{}", has(focus, " (none on this clip)"))));
-            let n = clip.as_ref().map_or(0, |c| c.analysis.bad_pixels.len());
-            ui.checkbox(&mut f.bad_pixels, format!("Bad pixels ({n} found)"));
-            let dark = clip.as_ref().is_some_and(|c| c.dark.is_some());
+    fn adjust_fixes(&mut self, ui: &mut egui::Ui, clip: Option<&Clip>) {
+        let ctx = ui.ctx().clone();
+        let f = &mut self.fixes;
+        ui.horizontal(|ui| {
+            ui.heading("Sensor fixes");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui::switch(ui, &mut f.enabled, "Apply fixes").on_hover_text("Compare with and without (X)");
+            });
+        });
+        ui.add_space(2.0);
+        let mut load_dark = false;
+        ui.add_enabled_ui(f.enabled, |ui| {
+            let focus = clip.is_some_and(|c| c.focus.is_some());
+            ui.add_enabled_ui(focus, |ui| {
+                let note = if focus { "" } else { "none on this clip" };
+                ui::switch_row(ui, &mut f.focus_pixels, "Focus pixels", note, |_| {});
+            });
+            let n = clip.map_or(0, |c| c.analysis.bad_pixels.len());
+            ui::switch_row(ui, &mut f.bad_pixels, "Bad pixels", &format!("{n} found"), |_| {});
+            ui::switch_row(ui, &mut f.pattern_noise, "Pattern noise", "", |_| {}).on_hover_text("Row and column noise in deep shadows");
+            if clip.is_some_and(|c| c.dark.is_some()) {
+                ui::switch_row(ui, &mut f.dark_frame, "Dark frame", "", |ui| load_dark = dark_button(ui));
+            } else {
+                ui.horizontal(|ui| {
+                    ui::label(ui, "Dark frame");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| load_dark = dark_button(ui));
+                });
+            }
             ui.horizontal(|ui| {
-                ui.add_enabled(dark, egui::Checkbox::new(&mut self.fixes.dark_frame, "Dark frame"));
-                if ui.button("Load…").on_hover_text("A clip shot with the lens cap on").clicked() {
-                    self.pick(&ctx, Pick::Dark);
-                }
+                ui::label(ui, "Vertical stripes");
+                ui::choice(ui, &mut f.stripes, &[(Auto::Off, "Off"), (Auto::Auto, "Auto"), (Auto::On, "On")]);
             });
-            let f = &mut self.fixes;
-            ui.checkbox(&mut f.pattern_noise, "Pattern noise").on_hover_text("Row and column noise in deep shadows");
-            egui::Grid::new("fixes").num_columns(2).show(ui, |ui| {
-                ui.label("Vertical stripes");
+            if clip.is_some_and(|c| c.analysis.dual_iso.is_some()) {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut f.stripes, Auto::Off, "Off");
-                    ui.selectable_value(&mut f.stripes, Auto::Auto, "Auto");
-                    ui.selectable_value(&mut f.stripes, Auto::On, "On");
+                    ui::label(ui, "Dual ISO");
+                    ui::choice(ui, &mut f.dual_iso, &[(Auto::Off, "Off"), (Auto::Auto, "Merge")]);
                 });
-                ui.end_row();
-                if clip.as_ref().is_some_and(|c| c.analysis.dual_iso.is_some()) {
-                    ui.label("Dual ISO");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut f.dual_iso, Auto::Off, "Off");
-                        ui.selectable_value(&mut f.dual_iso, Auto::Auto, "Merge");
-                    });
-                    ui.end_row();
-                }
-                ui.label("Chroma smooth");
-                ui.horizontal(|ui| {
-                    for (v, n) in [(0, "Off"), (2, "2x2"), (3, "3x3"), (5, "5x5")] {
-                        ui.selectable_value(&mut f.chroma_smooth, v, n);
+            }
+            ui.horizontal(|ui| {
+                ui::label(ui, "Chroma smooth");
+                ui::choice(ui, &mut f.chroma_smooth, &[(0, "Off"), (2, "2x2"), (3, "3x3"), (5, "5x5")]);
+            });
+        });
+        ui.horizontal(|ui| {
+            ui::label(ui, "Demosaic");
+            ui::choice(ui, &mut f.demosaic, &[(Demosaic::Bilinear, "Fast"), (Demosaic::Malvar, "Good"), (Demosaic::Rcd, "Best")]);
+        });
+        if load_dark {
+            self.pick(&ctx, Pick::Dark);
+        }
+    }
+
+    /// Shown while no clip is open.
+    fn welcome(&mut self, ui: &mut egui::Ui, area: Rect) {
+        ui.painter().rect_filled(area, 0.0, Color32::from_gray(18));
+        let middle = Rect::from_center_size(area.center(), vec2(area.width().min(420.0), 260.0));
+        ui.scope_builder(UiBuilder::new().max_rect(middle).layout(Layout::top_down(Align::Center)), |ui| {
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(104.0)));
+            ui.add_space(14.0);
+            ui.label(RichText::new("Drop an MLV clip here").font(ui::semibold(20.0)));
+            ui.label(RichText::new("or press O to open one").size(14.0).color(ui::DIM));
+            ui.add_space(16.0);
+            if ui::main_button(ui, "Open clip").clicked() {
+                self.pick(ui.ctx(), Pick::Clip);
+            }
+        });
+    }
+
+    fn details_card(&self, ui: &mut egui::Ui, area: Rect) {
+        let Some(l) = &self.loaded else { return };
+        let mut rows = facts(&l.clip);
+        let shown = l.shown.as_ref().map_or(0, |(f, _)| f.index + 1);
+        rows.push(("Graphics", self.adapter.clone()));
+        rows.push(("Playback", format!("frame {shown}, {} ready, {} skipped", l.decoder.buffered(), l.late)));
+        let name = l.clip.mlv.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        egui::Area::new(egui::Id::unique("details")).fixed_pos(area.min + vec2(16.0, 16.0)).show(ui.ctx(), |ui| {
+            ui::floating().inner_margin(16).show(ui, |ui| {
+                // Stays clear of the controls, and scrolls in a small window.
+                let room = area.size() - vec2(64.0, 164.0);
+                ui.set_max_width(room.x.min(460.0));
+                ui.spacing_mut().scroll.floating_allocated_width = 10.0;
+                egui::ScrollArea::vertical().max_height(room.y).show(ui, |ui| {
+                    ui.label(RichText::new(name).font(ui::semibold(15.0)));
+                    ui.add_space(6.0);
+                    for (k, v) in rows {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            let (r, _) = ui.allocate_exact_size(vec2(100.0, 16.0), Sense::hover());
+                            ui.painter().text(r.left_top(), Align2::LEFT_TOP, k, egui::FontId::proportional(13.0), ui::DIM);
+                            ui.add(egui::Label::new(v).wrap());
+                        });
+                    }
+                    for w in &l.clip.mlv.warnings {
+                        ui.label(RichText::new(w).color(ui::WARNING));
                     }
                 });
-                ui.end_row();
             });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Demosaic");
-            let d = &mut self.fixes.demosaic;
-            ui.selectable_value(d, Demosaic::Bilinear, "Fast");
-            ui.selectable_value(d, Demosaic::Malvar, "Good");
-            ui.selectable_value(d, Demosaic::Rcd, "Best");
-        });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Reset all").clicked() {
-                self.fixes = Fixes::default();
-                self.look = clip.as_ref().map_or(Look::default(), |c| c.default_look());
-            }
-            if ui.add_enabled(clip.is_some(), egui::Button::new("Save picture…")).on_hover_text("Current frame as PNG (S)").clicked() {
-                self.pick(&ctx, Pick::Snapshot);
-            }
         });
     }
 
     fn overlays(&mut self, ui: &mut egui::Ui, area: Rect) {
-        let note = |ui: &egui::Ui, at: Pos2, anchor: Align2, text: String, size: f32| {
-            let p = ui.painter();
-            let g = p.layout(text, egui::FontId::proportional(size), Color32::from_gray(235), area.width() * 0.8);
-            let r = anchor.anchor_size(at, g.size());
-            p.rect_filled(r.expand(8.0), 6.0, Color32::from_black_alpha(190));
-            p.galley(r.min, g, Color32::WHITE);
-        };
+        if self.loaded.is_none() && self.loading.is_none() {
+            self.welcome(ui, area);
+        }
+        if self.details {
+            self.details_card(ui, area);
+        }
         if let Some(p) = &self.loading {
             let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-            note(ui, area.center(), Align2::CENTER_CENTER, format!("Opening {name}…"), 16.0);
-        } else if self.loaded.is_none() {
-            let text = "Drop an MLV clip here, or press O to open one";
-            ui.painter().text(area.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(20.0), Color32::from_gray(170));
+            note(ui, "loading", area.shrink(16.0), Align2::CENTER_CENTER, |ui| {
+                ui.add(egui::Spinner::new().size(18.0).color(ui::TEXT));
+                ui.label(RichText::new(format!("Opening {name}…")).size(14.0));
+            });
         }
-        if self.details
-            && let Some(l) = &self.loaded
-        {
-            let mut t = describe(&l.clip);
-            let shown = l.shown.as_ref().map_or(0, |(f, _)| f.index + 1);
-            t += &format!("\nGraphics      {}\nPlayback      frame {shown}, {} ready, {} skipped", self.adapter, l.decoder.buffered(), l.late);
-            let font = egui::FontId::monospace(13.0);
-            let g = ui.painter().layout(t, font, Color32::from_gray(235), area.width() * 0.8);
-            let r = Rect::from_min_size(area.min + vec2(20.0, 20.0), g.size());
-            ui.painter().rect_filled(r.expand(10.0), 6.0, Color32::from_black_alpha(190));
-            ui.painter().galley(r.min, g, Color32::WHITE);
-        }
+        let top = area.shrink(16.0);
         if let Some(e) = self.loaded.as_ref().and_then(|l| l.error.clone()) {
-            note(ui, area.center_top() + vec2(0.0, 24.0), Align2::CENTER_TOP, e, 14.0);
-        }
-        if let Some((t, at)) = &self.message {
+            note(ui, "error", top, Align2::CENTER_TOP, |ui| {
+                ui::warning_icon(ui);
+                ui.label(e);
+            });
+        } else if let Some((t, at)) = &self.message {
             let left = Duration::from_secs(4).saturating_sub(at.elapsed());
             if left.is_zero() {
                 self.message = None;
             } else {
-                note(ui, area.center_top() + vec2(0.0, 24.0), Align2::CENTER_TOP, t.clone(), 14.0);
+                note(ui, "message", top, Align2::CENTER_TOP, |ui| {
+                    ui.label(t.as_str());
+                });
                 ui.ctx().request_repaint_after(left);
             }
         }
     }
+}
+
+fn full_screen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
+fn dark_button(ui: &mut egui::Ui) -> bool {
+    ui.button("Load…").on_hover_text("A clip shot with the lens cap on").clicked()
+}
+
+/// A short text over the picture that clicks go through.
+fn note(ui: &egui::Ui, id: &str, area: Rect, at: Align2, add: impl FnOnce(&mut egui::Ui)) {
+    let place = at.pos_in_rect(&area);
+    egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).pivot(at).fixed_pos(place).interactable(false).show(ui.ctx(), |ui| {
+        ui.set_max_width(area.width() * 0.8);
+        ui::floating().inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(add);
+        });
+    });
 }
 
 impl eframe::App for App {
@@ -898,119 +1081,36 @@ impl eframe::App for App {
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
             self.open(&ctx, p);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::mac::opened(&ctx) {
+            self.open(&ctx, p);
+        }
         self.keys(&ctx);
         self.advance(&ctx);
 
-        // In full screen the controls and the pointer go away while playing.
-        let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if ctx.input(|i| i.pointer.is_moving() || i.pointer.any_down() || !i.events.is_empty()) {
             self.last_input = Instant::now();
         }
-        let playing = self.loaded.as_ref().is_some_and(|l| l.clock.playing());
-        let idle = self.last_input.elapsed() > FADE_AFTER;
-        let bare = full && playing && idle && !self.panel;
-        if bare {
+        let wanted = self.wants_controls(&ctx);
+        if full_screen(&ctx) && self.loaded.is_some() && !wanted && !self.panel {
             ctx.set_cursor_icon(egui::CursorIcon::None);
-        } else {
-            let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(8.0);
-            egui::Panel::bottom("controls").frame(frame).show(ui, |ui| self.controls(ui));
-            if self.panel {
-                egui::Panel::right("adjust").default_size(310.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.adjust_panel(ui));
-                });
-            }
+        }
+        if self.panel {
+            let frame = egui::Frame::NONE.fill(ui::PANEL);
+            egui::Panel::right("adjust").exact_size(328.0).resizable(false).frame(frame).show(ui, |ui| self.adjust_panel(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
             let area = ui.max_rect();
             self.picture(ui, area);
             self.overlays(ui, area);
+            let opacity = ctx.animate_bool_with_time(egui::Id::unique("show controls"), wanted, 0.2);
+            if opacity > 0.0 && self.loaded.is_some() {
+                self.controls(ui, area, opacity);
+            } else {
+                self.bar = Rect::NOTHING;
+            }
         });
     }
-}
-
-#[derive(Clone, Copy)]
-enum Icon {
-    Play,
-    Pause,
-    StepBack,
-    StepForward,
-    Previous,
-    Next,
-    Repeat,
-    Sound,
-    Muted,
-    FullScreen,
-}
-
-/// Drawn by hand: the built-in fonts don't have media symbols.
-fn icon_button(ui: &mut egui::Ui, icon: Icon, name: &str, active: bool, size: Vec2) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    let look = ui.style().interact_selectable(&r, active);
-    let p = ui.painter();
-    p.rect_filled(rect, 4.0, look.weak_bg_fill);
-    let k = size.y * 0.26;
-    let at = |x: f32, y: f32| rect.center() + vec2(x, y) * k;
-    let c = look.fg_stroke.color;
-    let line = egui::Stroke::new(1.6, c);
-    let triangle = |x0: f32, x1: f32| {
-        p.add(egui::Shape::convex_polygon(vec![at(x0, -1.0), at(x1, 0.0), at(x0, 1.0)], c, egui::Stroke::NONE));
-    };
-    let bar = |x: f32, w: f32| {
-        p.rect_filled(Rect::from_min_max(at(x, -1.0), at(x + w, 1.0)), 0.0, c);
-    };
-    let path = |v: &[(f32, f32)]| {
-        p.add(egui::Shape::line(v.iter().map(|q| at(q.0, q.1)).collect(), line));
-    };
-    match icon {
-        Icon::Play => triangle(-0.75, 1.0),
-        Icon::Pause => {
-            bar(-0.8, 0.55);
-            bar(0.25, 0.55);
-        }
-        Icon::StepBack => {
-            triangle(0.4, -0.9);
-            bar(0.6, 0.3);
-        }
-        Icon::StepForward => {
-            triangle(-0.4, 0.9);
-            bar(-0.9, 0.3);
-        }
-        Icon::Previous => {
-            bar(-1.2, 0.3);
-            triangle(0.0, -0.9);
-            triangle(1.1, 0.1);
-        }
-        Icon::Next => {
-            triangle(-1.1, -0.1);
-            triangle(0.0, 0.9);
-            bar(0.9, 0.3);
-        }
-        Icon::Repeat => {
-            path(&[(-1.1, 0.1), (-1.1, -0.6), (1.0, -0.6)]);
-            path(&[(0.6, -1.0), (1.1, -0.6), (0.6, -0.2)]);
-            path(&[(1.1, -0.1), (1.1, 0.6), (-1.0, 0.6)]);
-            path(&[(-0.6, 1.0), (-1.1, 0.6), (-0.6, 0.2)]);
-        }
-        Icon::Sound | Icon::Muted => {
-            p.rect_filled(Rect::from_min_max(at(-1.1, -0.4), at(-0.5, 0.4)), 0.0, c);
-            let horn = vec![at(-0.6, -0.4), at(0.0, -1.0), at(0.0, 1.0), at(-0.6, 0.4)];
-            p.add(egui::Shape::convex_polygon(horn, c, egui::Stroke::NONE));
-            if matches!(icon, Icon::Muted) {
-                path(&[(0.4, -0.4), (1.2, 0.4)]);
-                path(&[(0.4, 0.4), (1.2, -0.4)]);
-            } else {
-                path(&[(0.4, -0.45), (0.6, 0.0), (0.4, 0.45)]);
-                path(&[(0.8, -0.85), (1.15, 0.0), (0.8, 0.85)]);
-            }
-        }
-        Icon::FullScreen => {
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                path(&[(x * 1.1, y * 0.35), (x * 1.1, y * 0.9), (x * 0.5, y * 0.9)]);
-            }
-        }
-    }
-    r.on_hover_text(name)
 }
 
 struct Paint {

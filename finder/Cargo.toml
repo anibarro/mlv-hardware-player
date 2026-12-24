@@ -1,0 +1,13 @@
+[package]
+name = "mlv-finder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MLV thumbnails and clip details for Finder on macOS"
+
+[lib]
+name = "mlv_finder"
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+mlv-player = { path = "..", default-features = false }

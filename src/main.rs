@@ -3,7 +3,7 @@
 use mlvplay::gpu::{self, Gpu};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Demosaic, Fixes, Look};
-use mlvplay::{app, lut};
+use mlvplay::{app, lut, thumbnail};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,6 +13,8 @@ usage: mlv-player [FILE.MLV]            open the player
        mlv-player --info FILE           describe a clip
        mlv-player --snapshot OUT.png FILE [--frame N]
        mlv-player --bench FILE          measure decoding and GPU speed
+       mlv-player --thumbnail OUT.png FILE
+       mlv-player --uninstall [--quiet] Windows: remove the installed player
 
 options for the commands above:
   --no-fixes            leave sensor defects in
@@ -35,6 +37,7 @@ struct Args {
     dark: Option<PathBuf>,
     lut: Option<PathBuf>,
     width: Option<u32>,
+    quiet: bool,
     fixes: Fixes,
     look: Look,
 }
@@ -49,12 +52,13 @@ fn parse() -> Result<Args, String> {
             v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
         }
         match name.as_str() {
-            "--info" | "--bench" | "--help" | "-h" | "--version" => a.command = Some(name),
-            "--snapshot" => {
+            "--info" | "--bench" | "--uninstall" | "--remove-details" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--snapshot" | "--thumbnail" => {
                 a.out = Some(value()?.into());
                 a.command = Some(name);
             }
             "--frame" => a.frame = num(value()?)?,
+            "--quiet" => a.quiet = true,
             "--no-fixes" => a.fixes.enabled = false,
             "--pattern-noise" => a.fixes.pattern_noise = true,
             "--chroma-smooth" => {
@@ -96,11 +100,16 @@ fn main() {
             println!("mlv-player {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("--uninstall") => uninstall(a.quiet),
+        // Part of uninstalling, started as administrator.
+        #[cfg(windows)]
+        Some(mlvplay::install::REMOVE_DETAILS) => mlvplay::install::remove_details(),
         Some(c) => {
             let file = a.file.as_deref().ok_or("no clip given")?;
             match c {
                 "--info" => info(file),
                 "--snapshot" => snapshot(&a, file),
+                "--thumbnail" => thumbnail(&a, file),
                 _ => bench(&a, file),
             }
         }
@@ -199,4 +208,45 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     let gpu = t.elapsed().as_secs_f64() / count as f64;
     println!("upload and develop: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
     Ok(())
+}
+
+fn thumbnail(a: &Args, file: &Path) -> Result<(), String> {
+    let clip = Clip::open(file)?;
+    let t = thumbnail::render(&clip, thumbnail::best_frame(&clip), a.width.unwrap_or(1024))?;
+    app::save_png(a.out.as_deref().unwrap(), &t.rgba, t.width, t.height)
+}
+
+#[cfg(windows)]
+fn uninstall(quiet: bool) -> Result<(), String> {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+    let ask = |text: &str| MessageDialog::new().set_title("MLV Player").set_description(text);
+    if !quiet {
+        let sure = ask("Remove MLV Player from this computer? Your clips stay where they are.");
+        if sure.set_buttons(MessageButtons::YesNo).show() != MessageDialogResult::Yes {
+            return Ok(());
+        }
+    }
+    use mlvplay::install;
+    // Quietly there is nobody to ask for an administrator, so that part stays.
+    if !quiet && install::has_details() {
+        if let Err(e) = install::as_administrator(install::REMOVE_DETAILS) {
+            let text = format!(
+                "The clip details in File Explorer's right pane could not be removed: {e}.\n\n\
+                 Remove the player anyway? To remove the details later, install it again."
+            );
+            if ask(&text).set_buttons(MessageButtons::YesNo).show() != MessageDialogResult::Yes {
+                return Ok(());
+            }
+        }
+    }
+    let r = install::uninstall();
+    if !quiet {
+        ask(&r.clone().map_or_else(|e| format!("That didn't work: {e}"), |_| "MLV Player was removed.".into())).show();
+    }
+    r
+}
+
+#[cfg(not(windows))]
+fn uninstall(_: bool) -> Result<(), String> {
+    Err("this option is for Windows".into())
 }

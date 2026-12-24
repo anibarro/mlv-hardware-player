@@ -29,6 +29,14 @@ pub struct Spec {
     pub noise: f32,
     /// Ratio between the two exposures, 1 = off.
     pub dual_iso: f32,
+    /// Frames at the start that were recorded before dual ISO took effect.
+    pub single_iso: u32,
+    /// Whether the camera only switches to `range` after the first two frames: one
+    /// with all 14 bits and one of garbage, both with a single exposure.
+    pub late_start: bool,
+    /// Puts a sun into the sky that is so bright that the sensor reads it as
+    /// darker than clipping, as Canon's do.
+    pub sun: bool,
     /// Pixels combined per axis.
     pub sampling: (u8, u8),
     /// Frames per file, 0 = everything in one.
@@ -60,6 +68,9 @@ impl Default for Spec {
             hot_pixels: 40,
             noise: 3.0,
             dual_iso: 1.0,
+            single_iso: 0,
+            late_start: false,
+            sun: false,
             sampling: (3, 3),
             split: 0,
             range: 12952,
@@ -165,15 +176,20 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
     let t = n as f32 * s.fps.1 as f32 / s.fps.0 as f32;
     let shift = 14 - s.bits;
     let mut rng = Rng(0x9e37_79b9 ^ (n + 1).wrapping_mul(0x0100_0193));
-    let white = BLACK + s.range as f32;
+    if s.late_start && n == 1 {
+        return (0..w * h).map(|i| if i % 999 == 0 { 16000 } else { (rng.next() * 900.0) as u16 >> shift }).collect();
+    }
+    let range = if s.late_start && n == 0 { 12952.0 } else { s.range as f32 };
+    let white = BLACK + range;
+    let dual_iso = if n < s.single_iso || s.late_start && n == 0 { 1.0 } else { s.dual_iso };
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
             let ch = (x & 1) + (y & 1);
             let light = scene(x as f32, y as f32, w as f32, h as f32, t)[ch] * (neutral[ch] / top) as f32;
-            let mut v = light * s.range as f32 / s.dual_iso.sqrt();
-            if s.dual_iso > 1.0 && y % 4 >= 2 {
-                v *= s.dual_iso;
+            let mut v = light * range / dual_iso.sqrt();
+            if dual_iso > 1.0 && y % 4 >= 2 {
+                v *= dual_iso;
             }
             if s.stripes {
                 v /= STRIPE_GAIN[x & 7];
@@ -182,7 +198,11 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
                 v = v * 0.45 + 30.0;
             }
             v += BLACK + rng.normal() * s.noise;
-            px.push(v.clamp(0.0, white) as u16);
+            v = v.clamp(0.0, white);
+            if s.sun {
+                v = sunlit(s, x, y, v, range, dual_iso > 1.0 && y % 4 >= 2);
+            }
+            px.push(v as u16);
         }
     }
     for &(i, bright) in hot {
@@ -190,6 +210,24 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
     }
     px.iter_mut().for_each(|v| *v >>= shift);
     px
+}
+
+/// Where the sun is, and how far from its centre it blows everything out.
+pub fn sun(s: &Spec) -> (f32, f32, f32) {
+    (s.width as f32 * 0.8, s.height as f32 * 0.2, s.height as f32 * 0.09)
+}
+
+/// The low ISO rows stay below white in the middle, and all rows dip around it.
+fn sunlit(s: &Spec, x: usize, y: usize, v: f32, range: f32, bright: bool) -> f32 {
+    let (cx, cy, r) = sun(s);
+    let d = (x as f32 - cx).hypot(y as f32 - cy) / r;
+    let level = match d {
+        d if d < 0.35 => if bright { 1.0 } else { 0.85 },
+        d if d < 0.45 => 0.8,
+        d if d < 1.0 => 1.0,
+        _ => return v,
+    };
+    BLACK + range * level
 }
 
 pub fn hot_pixels(s: &Spec) -> Vec<(usize, bool)> {

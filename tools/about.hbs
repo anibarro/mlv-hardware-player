@@ -1,0 +1,14 @@
+MLV Player is free software under the GNU General Public License, version 3 or
+later (see LICENSE). It contains the libraries below, under their own licences.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+{{/each}}

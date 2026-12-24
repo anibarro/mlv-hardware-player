@@ -18,6 +18,8 @@ pub struct DualIso {
 
 #[derive(Clone, Debug)]
 pub struct Analysis {
+    /// Frames before this one are unusable, see [`first_settled`].
+    pub first_settled: usize,
     pub stripes: [f32; 8],
     pub stripes_needed: bool,
     /// Sensor coordinates.
@@ -50,16 +52,34 @@ impl Image {
     }
 }
 
+/// The first frame with levels that fit the clip. Cameras can take a frame or two
+/// to switch to a mode with fewer bits: those hold other levels, or garbage.
+pub fn first_settled(m: &Mlv) -> usize {
+    const MOST: usize = 5;
+    let fits = |i: usize| {
+        // Damaged frames are not hidden.
+        let Ok(f) = decode_frame(m, i) else { return true };
+        let (w, h) = (m.width as usize, m.height as usize);
+        let range = m.white - m.black;
+        let limits = m.black - range / 4..=m.white + range / 4;
+        // An odd step, to meet all colours.
+        let all = (0..w * h).step_by((w * h / 20_000) | 1);
+        let count = all.clone().count();
+        all.filter(|&i| !limits.contains(&(f.sample(i) as i32))).count() < count / 200 + 1
+    };
+    (0..m.frames.len().min(MOST)).find(|&i| fits(i)).unwrap_or(0)
+}
+
 /// Finds the level where the sensor clips, if that is below the white level in
 /// the file. Some lossless modes with fewer bits record one that is never
 /// reached, which would leave blown areas pink.
 ///
 /// Clipped pixels pile up on the highest level, while the brightest parts of
 /// an ordinary picture thin out towards it.
-pub fn white_level(m: &Mlv) -> Option<i32> {
+pub fn white_level(m: &Mlv, first: usize) -> Option<i32> {
     const FRAMES: usize = 9;
-    let n = m.frames.len();
-    let mut picks: Vec<usize> = (0..FRAMES).map(|i| i * (n - 1) / (FRAMES - 1)).collect();
+    let last = m.frames.len() - 1;
+    let mut picks: Vec<usize> = (0..FRAMES).map(|i| first + i * (last - first) / (FRAMES - 1)).collect();
     picks.dedup();
     let (w, h) = (m.width as usize, m.height as usize);
     let count = |i: usize| {
@@ -105,33 +125,45 @@ fn clip_level(hist: &[u32], black: i32, white: i32) -> Option<i32> {
     (pile > 4 * below).then_some(top as i32)
 }
 
-/// Runs on a few frames spread over the clip. `focus` marks pixels that are
+/// Runs on a few frames from `first_settled` on. `focus` marks pixels that are
 /// already known to be wrong at the pan position of the first frame.
-pub fn analyse(m: &Mlv, focus: &Mask) -> Result<Analysis, String> {
+pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, String> {
     let last = m.frames.len() - 1;
-    let mut picks = vec![0, last / 2, last];
+    let mut picks = vec![first_settled, last.midpoint(first_settled), last];
     picks.dedup();
     // A few unreadable frames shouldn't stop the clip from opening.
-    let frames: Vec<Frame> = std::thread::scope(|s| {
+    let mut frames: Vec<Frame> = std::thread::scope(|s| {
         let jobs: Vec<_> = picks.iter().map(|&i| s.spawn(move || decode_frame(m, i))).collect();
         jobs.into_iter().filter_map(|j| j.join().ok()?.ok()).collect()
     });
-    let first = match frames.first() {
-        Some(_) => &frames[0],
-        None => return Err(decode_frame(m, 0).err().unwrap_or_else(|| "no readable frames".into())),
-    };
+    if frames.is_empty() {
+        return Err(decode_frame(m, 0).err().unwrap_or_else(|| "no readable frames".into()));
+    }
+    let pan = m.frames[0].pan;
+    let tagged = matches!(m.meta.dual_iso, Some((mode, _)) if mode != 0);
+    let ratio = if tagged { 1.25 } else { 1.8 };
+    // Cameras can record a frame or two before dual ISO takes effect.
+    let dual: Vec<bool> = frames.iter().map(|f| dark_row(m, f, ratio).is_some()).collect();
+    if let [false, true, rest @ ..] = &dual[..]
+        && rest.iter().all(|&d| d)
+    {
+        match decode_frame(m, last / 4) {
+            Ok(f) if dark_row(m, &f, ratio).is_some() => frames[0] = f,
+            _ => drop(frames.remove(0)),
+        }
+    }
+    let first = &frames[0];
     let images: Vec<Image> = frames.iter().map(|f| Image::new(m, f)).collect();
     let img = &images[0];
 
-    let tagged = matches!(m.meta.dual_iso, Some((mode, _)) if mode != 0);
-    let dual_iso = dark_row(m, first, if tagged { 1.25 } else { 1.8 })
+    let dual_iso = dark_row(m, first, ratio)
         .and_then(|row| match_exposures(img, row))
         .filter(|d| d.gain > if tagged { 1.2 } else { 1.8 });
     let (stripes, stripes_needed) = if dual_iso.is_some() { ([1.0; 8], false) } else { stripes(img) };
 
     let mut bad: Option<Vec<(u16, u16)>> = None;
     for (f, img) in frames.iter().zip(&images) {
-        let skip = if f.pan == first.pan { Some(focus) } else { None };
+        let skip = if f.pan == pan { Some(focus) } else { None };
         let (cx, cy) = ((f.pan.0 + 7) & !7, f.pan.1 & !1);
         let found: Vec<_> = find_bad_pixels(img, skip, dual_iso.is_some(), frames.len() >= 3)
             .iter()
@@ -144,6 +176,7 @@ pub fn analyse(m: &Mlv, focus: &Mask) -> Result<Analysis, String> {
         });
     }
     Ok(Analysis {
+        first_settled,
         stripes,
         stripes_needed,
         bad_pixels: bad.unwrap_or_default(),
@@ -258,9 +291,9 @@ fn find_bad_pixels(img: &Image, skip: Option<&Mask>, dual_iso: bool, confirmed: 
     if out.len() > img.px.len() / 200 { vec![] } else { out }
 }
 
-/// Finds which rows (mod 4) of a dual ISO frame hold the low ISO exposure.
-/// Cheap enough to run on every frame.
-pub fn dark_row(m: &Mlv, f: &Frame, min_ratio: f32) -> Option<u32> {
+/// Typical green above black, for each row mod 4. Cheap enough to run on every
+/// frame.
+fn row_levels(m: &Mlv, f: &Frame) -> [f32; 4] {
     let (w, h) = (m.width as usize, m.height as usize);
     let groups = (h / 4).min(48);
     let cols = (w / 2).min(64);
@@ -276,11 +309,25 @@ pub fn dark_row(m: &Mlv, f: &Frame, min_ratio: f32) -> Option<u32> {
         let mid = v.len() / 2;
         *l = (*v.select_nth_unstable(mid).1 as f32 - m.black as f32).max(1.0);
     }
+    level
+}
+
+/// Finds which rows (mod 4) of a dual ISO frame hold the low ISO exposure.
+pub fn dark_row(m: &Mlv, f: &Frame, min_ratio: f32) -> Option<u32> {
+    let level = row_levels(m, f);
     let ratio = |d: usize| {
         level[(d + 2) % 4].min(level[(d + 3) % 4]) / level[d].max(level[(d + 1) % 4])
     };
     let best = (0..4).max_by(|&a, &b| ratio(a).total_cmp(&ratio(b)))?;
     (ratio(best) > min_ratio).then_some(best as u32)
+}
+
+/// Whether a frame of a dual ISO clip surely has one exposure. Where most of it is
+/// black or blown, nothing can be said.
+pub fn is_single_iso(m: &Mlv, f: &Frame) -> bool {
+    let level = row_levels(m, f);
+    let (low, high) = level.iter().fold((f32::MAX, 0f32), |(a, b), &v| (a.min(v), b.max(v)));
+    low * m.scale14() > 100.0 && high < 0.8 * (m.white - m.black) as f32 && high < 1.1 * low
 }
 
 fn match_exposures(img: &Image, dark_row: u32) -> Option<DualIso> {
@@ -371,8 +418,8 @@ mod tests {
         let mut clipped = hist(&|v| if v < 3490.0 { bell(v, 2500.0, 400.0, 900.0) } else { 0.0 });
         clipped[3490] = 9000;
         assert_eq!(clip_level(&clipped, 2047, 3817), Some(3490));
-        // A few highlights that thin out over many levels, from an EOS 6D clip.
-        let tail = [1173, 1140, 1085, 788, 718, 513, 307, 160, 114, 58, 28, 3, 2, 0, 4, 0, 3];
+        // A few highlights that thin out over many levels.
+        let tail: [u32; 17] = std::array::from_fn(|i| (1200.0 * (-(i as f32 / 5.0).powi(2)).exp()) as u32 + 2);
         let mut seed = 1u32;
         let mut sparse = vec![0; 1 << 14];
         for (i, &n) in tail.iter().enumerate() {

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schema version="1.0" xmlns="http://www.apple.com/metadata">
+	<attributes>
+		<attribute name="io_github_anibarro_mlv_frame_rate" multivalued="false" type="CFNumber"/>
+	</attributes>
+	<types>
+		<type name="io.github.anibarro.mlv">
+			<allattrs>
+				kMDItemPixelWidth
+				kMDItemPixelHeight
+				kMDItemDurationSeconds
+				io_github_anibarro_mlv_frame_rate
+				kMDItemAcquisitionModel
+				kMDItemLensModel
+				kMDItemFocalLength
+				kMDItemFNumber
+				kMDItemExposureTimeSeconds
+				kMDItemISOSpeed
+				kMDItemAudioChannelCount
+				kMDItemAudioSampleRate
+				kMDItemContentCreationDate
+			</allattrs>
+			<displayattrs>
+				kMDItemPixelWidth
+				kMDItemPixelHeight
+				kMDItemDurationSeconds
+				io_github_anibarro_mlv_frame_rate
+				kMDItemAcquisitionModel
+				kMDItemLensModel
+				kMDItemFocalLength
+				kMDItemFNumber
+				kMDItemExposureTimeSeconds
+				kMDItemISOSpeed
+				kMDItemAudioChannelCount
+				kMDItemAudioSampleRate
+				kMDItemContentCreationDate
+			</displayattrs>
+		</type>
+	</types>
+</schema>

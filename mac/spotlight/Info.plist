@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>MLV Details</string>
+	<key>CFBundleIdentifier</key><string>io.github.anibarro.mlv-player.spotlight</string>
+	<key>CFBundleExecutable</key><string>spotlight</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundlePackageType</key><string>BNDL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleShortVersionString</key><string>VERSION</string>
+	<key>CFBundleVersion</key><string>VERSION</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key><string>MDImporter</string>
+			<key>LSItemContentTypes</key><array><string>io.github.anibarro.mlv</string></array>
+		</dict>
+	</array>
+	<key>CFPlugInDynamicRegistration</key><string>NO</string>
+	<key>CFPlugInFactories</key>
+	<dict><key>5E0C6B52-7A0B-4C1B-9B0E-3C7D51F2A6E4</key><string>MlvImporterFactory</string></dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>8B08C4BF-415B-11D8-B3F9-0003936726FC</key>
+		<array><string>5E0C6B52-7A0B-4C1B-9B0E-3C7D51F2A6E4</string></array>
+	</dict>
+</dict>
+</plist>

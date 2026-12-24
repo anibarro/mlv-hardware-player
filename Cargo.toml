@@ -1,25 +1,73 @@
-[package]
-name = "mlv-player"
-version = "0.1.0"
+[workspace]
+members = ["explorer", "finder", "setup"]
+
+[workspace.package]
+version = "0.6.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
+
+[package]
+name = "mlv-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Hardware-accelerated player for Magic Lantern MLV raw video"
 default-run = "mlv-player"
 
 [lib]
 name = "mlvplay"
 
+[[bin]]
+name = "mlv-player"
+path = "src/main.rs"
+required-features = ["player"]
+
+[[test]]
+name = "pipeline"
+required-features = ["player"]
+
+[features]
+default = ["player"]
+# Everything that needs a window, sound or a graphics card. The File Explorer
+# add-on does without, which keeps it small.
+player = ["dep:cpal", "dep:eframe", "dep:env_logger", "dep:pollster", "dep:rfd", "dep:winit", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "setup"]
+# Installing and removing the player on Windows.
+setup = ["dep:windows"]
+
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
-cpal = "0.18"
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "links"] }
-env_logger = { version = "0.11", default-features = false }
+cpal = { version = "0.18", optional = true }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "links"], optional = true }
+env_logger = { version = "0.11", default-features = false, optional = true }
 log = "0.4"
 miniz_oxide = "0.8"
 half = "2"
 png = "0.18"
-pollster = "0.4"
-rfd = "0.18"
+pollster = { version = "0.4", optional = true }
+rfd = { version = "0.18", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+optional = true
+features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# Only to receive clips opened from Finder.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSUserDefaults"], optional = true }
+winit = { version = "0.30", default-features = false, optional = true }
 
 [profile.release]
 lto = "thin"

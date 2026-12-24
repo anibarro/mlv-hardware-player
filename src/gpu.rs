@@ -355,7 +355,8 @@ impl Gpu {
         }
 
         let a = &clip.analysis;
-        let dual = a.dual_iso.filter(|_| on && fixes.dual_iso != Auto::Off);
+        let recorded_dual = a.dual_iso.filter(|_| !frame.single_iso);
+        let dual = recorded_dual.filter(|_| on && fixes.dual_iso != Auto::Off);
         let stripes = on
             && match fixes.stripes {
                 Auto::Off => false,
@@ -371,7 +372,7 @@ impl Gpu {
             flags: if on && fixes.dark_frame && im.dark.is_some() { DARK_FRAME } else { 0 }
                 | if stripes { STRIPES } else { 0 }
                 // Also set when the merge is off, because pixel repair depends on it.
-                | if a.dual_iso.is_some() { DUAL_ISO } else { 0 },
+                | if recorded_dual.is_some() { DUAL_ISO } else { 0 },
             scale: k,
             black: clip.mlv.black as f32,
             white: (clip.mlv.white - clip.mlv.black) as f32 * k,
@@ -416,7 +417,7 @@ impl Gpu {
                 cur = 1 - cur;
             }
             // Row statistics are meaningless while two exposures alternate.
-            if on && fixes.pattern_noise && a.dual_iso.is_none() {
+            if on && fixes.pattern_noise && recorded_dual.is_none() {
                 let off = im.offsets.as_entire_binding();
                 run(&p.noise_columns, (w.div_ceil(64), 1), &[(4, off.clone()), (6, tex(&im.raw[cur]))]);
                 run(&p.noise_rows, (h.div_ceil(64), 1), &[(4, off.clone()), (6, tex(&im.raw[cur]))]);
@@ -496,6 +497,21 @@ impl Gpu {
         }
     }
 
+    fn paint_into(&self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let mut pass = enc
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Default::default(),
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        self.paint(&mut pass);
+    }
+
     /// Draws into an RGBA image in memory. The target format given to
     /// [`Gpu::new`] must be `Rgba8Unorm`.
     pub fn render_image(&mut self, clip: &Clip, look: &Look, w: u32, h: u32) -> Result<Vec<u8>, String> {
@@ -520,19 +536,7 @@ impl Gpu {
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
         let view = tex.create_view(&Default::default());
-        let mut pass = enc
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Default::default(),
-                })],
-                ..Default::default()
-            })
-            .forget_lifetime();
-        self.paint(&mut pass);
-        drop(pass);
+        self.paint_into(&mut enc, &view);
         enc.copy_texture_to_buffer(
             tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -547,7 +551,9 @@ impl Gpu {
         self.wait()?;
         rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         let data = buf.get_mapped_range(..).map_err(|e| e.to_string())?;
-        Ok(data.chunks(stride as usize).flat_map(|r| &r[..w as usize * 4]).copied().collect())
+        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+        data.chunks(stride as usize).for_each(|r| out.extend_from_slice(&r[..w as usize * 4]));
+        Ok(out)
     }
 
     /// Blocks until the GPU has finished everything submitted so far.

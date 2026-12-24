@@ -7,6 +7,7 @@ use mlvplay::gpu::{Gpu, headless};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Auto, Curve, Demosaic, Fixes, Look};
 use mlvplay::synth::{self, Spec};
+use mlvplay::thumbnail;
 use std::path::PathBuf;
 
 struct Temp(PathBuf);
@@ -192,8 +193,55 @@ fn dual_iso_is_merged() {
     let off = psnr(&render(&clip, &Fixes { dual_iso: Auto::Off, ..Fixes::default() }, &linear(&clip), 1), &want);
     let on = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
     println!("dual ISO: {off:.1} -> {on:.1} dB");
-    assert!(on > 28.0 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
+    assert!(on > 41.5 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
     assert!(dir.clip(&Spec { noise: 6.0, ..plain() }).analysis.dual_iso.is_none());
+}
+
+#[test]
+fn frames_before_dual_iso_starts() {
+    let dir = Temp::new("late");
+    let s = Spec { dual_iso: 8.0, noise: 6.0, frames: 9, camera: 0x8000_0285, ..plain() };
+    // A usable frame with one exposure, which has nothing to merge.
+    let clip = dir.clip(&Spec { single_iso: 1, ..s.clone() });
+    assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.03);
+    assert_eq!(clip.analysis.first_settled, 0);
+    let single = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 0), &truth(&Spec { dual_iso: 1.0, ..s.clone() }, &clip, 0));
+    println!("one exposure: {single:.1} dB");
+    assert!(single > 39.0, "{single:.1} dB");
+    // Two frames with other levels than the rest.
+    let clip = dir.clip(&Spec { late_start: true, range: 800, noise: 0.5, ..s });
+    assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.05);
+    assert_eq!(clip.analysis.first_settled, 2);
+    let look = linear(&clip);
+    let good = render(&clip, &Fixes::default(), &look, 2);
+    for early in 0..2 {
+        assert_eq!(clip.decode(early).unwrap().index, early);
+        assert!(render(&clip, &Fixes::default(), &look, early) == good);
+    }
+}
+
+#[test]
+fn the_sun_is_white_in_dual_iso() {
+    let dir = Temp::new("sun");
+    let s = Spec { dual_iso: 8.0, noise: 6.0, camera: 0x8000_0285, sun: true, ..plain() };
+    let clip = dir.clip(&s);
+    assert!((clip.analysis.dual_iso.expect("detected").gain / 8.0 - 1.0).abs() < 0.03);
+    let (cx, cy, r) = synth::sun(&s);
+    let picture = render(&clip, &Fixes::default(), &clip.default_look(), 1);
+    let small = thumbnail::render(&clip, 1, 320).unwrap();
+    for (name, rgba, w, size) in [("picture", &picture, s.width, 1.0), ("thumbnail", &small.rgba, small.width, small.width as f32 / s.width as f32)] {
+        let (mut darkest, mut colour) = (255, 0);
+        for (i, px) in rgba.chunks_exact(4).enumerate() {
+            let (x, y) = ((i as u32 % w) as f32 / size, (i as u32 / w) as f32 / size);
+            if (x - cx).hypot(y - cy) < 0.8 * r {
+                let (low, high) = (px[..3].iter().min().unwrap(), px[..3].iter().max().unwrap());
+                darkest = darkest.min(*low);
+                colour = colour.max(high - low);
+            }
+        }
+        println!("{name}: darkest {darkest}, colour {colour}");
+        assert!(darkest > 240 && colour <= 4, "{name}: darkest {darkest}, colour {colour}");
+    }
 }
 
 #[test]
@@ -246,5 +294,58 @@ fn damaged_files_open_as_far_as_possible() {
     for junk in [&b""[..], b"MLVI", b"RIFF0000000000000000000", &data[..300]] {
         std::fs::write(&p, junk).unwrap();
         assert!(Clip::open(&p).is_err());
+    }
+}
+
+#[test]
+fn thumbnail_matches_the_player() {
+    let dir = Temp::new("thumbnail");
+    for spec in [plain(), Spec { sampling: (3, 5), ..plain() }, Spec { dual_iso: 4.0, frames: 3, ..plain() }] {
+        let clip = dir.clip(&spec);
+        let t = thumbnail::render(&clip, 1, 160).unwrap();
+        let (w, h) = clip.display_size();
+        assert_eq!(t.width.max(t.height), 160);
+        assert!((t.width as f32 / t.height as f32 / (w / h) - 1.0).abs() < 0.02);
+        let (_, device, queue) = headless().unwrap();
+        let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_clip(&clip).unwrap();
+        let f = clip.decode(1).unwrap();
+        gpu.upload(&f);
+        gpu.develop(&clip, &f, &Fixes::default());
+        let full = gpu.render_image(&clip, &clip.default_look(), t.width, t.height).unwrap();
+        let db = psnr(&t.rgba, &full);
+        assert!(db > 24.0, "{db} for {spec:?}");
+    }
+}
+
+/// Shrinking must not mix clipped and unclipped pixels before the clipped ones
+/// are turned white.
+#[test]
+fn small_pictures_keep_highlights_white() {
+    let dir = Temp::new("small");
+    let clip = dir.clip(&plain());
+    let look = clip.default_look();
+    let (_, device, queue) = headless().unwrap();
+    let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+    gpu.set_clip(&clip).unwrap();
+    let mut f = clip.decode(0).unwrap();
+    // Neutral stripes, eight pixels wide each: blown and dark.
+    let (w, h) = (clip.mlv.width as usize, clip.mlv.height as usize);
+    let g = color::transform(clip.camera, look.kelvin as f64, look.tint as f64).gains;
+    let (black, range) = (clip.mlv.black as f32, (clip.mlv.white - clip.mlv.black) as f32);
+    let px = (0..w * h).map(|i| {
+        let (x, y) = (i % w, i / w);
+        let level = if x / 8 % 2 == 0 { 9.0 } else { 0.05 };
+        (black + (level / g[(x & 1) + (y & 1)]).min(1.0) * range) as u16
+    });
+    f.samples = mlvplay::decode::Samples::Unpacked(px.collect());
+    f.bits = 16;
+    gpu.upload(&f);
+    gpu.develop(&clip, &f, &Fixes { enabled: false, ..Fixes::default() });
+    // One pixel for a pair of stripes.
+    let img = gpu.render_image(&clip, &look, w as u32 / 16, h as u32 / 16).unwrap();
+    for p in img.chunks_exact(4) {
+        let (lo, hi) = (p[..3].iter().min().unwrap(), p[..3].iter().max().unwrap());
+        assert!(*lo > 100 && hi - lo < 12, "{p:?}");
     }
 }

@@ -75,7 +75,7 @@ pub struct Metadata {
 
 pub struct Mlv {
     pub path: PathBuf,
-    files: Vec<File>,
+    files: Vec<Box<dyn Source>>,
     pub frames: Vec<FrameRef>,
     /// When each frame is shown, in frame periods. Gaps are dropped frames.
     pub slots: Vec<u32>,
@@ -119,9 +119,25 @@ fn str_at(b: &[u8], o: usize, len: usize) -> String {
     String::from_utf8_lossy(&s[..end]).trim().to_string()
 }
 
-/// Positional read that never touches a shared cursor, so decoder threads can
-/// read from one handle at the same time. Returns the bytes actually read.
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+/// Where a recording is read from. Decoder threads read at the same time.
+pub trait Source: Send + Sync {
+    fn size(&self) -> io::Result<u64>;
+    /// Fills the buffer unless the data ends first. Returns the bytes read.
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+
+impl Source for File {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        read_file_at(self, buf, offset)
+    }
+}
+
+/// Positional read that never touches a shared cursor.
+fn read_file_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut done = 0;
     while done < buf.len() {
         #[cfg(unix)]
@@ -171,11 +187,11 @@ const KNOWN: [&[u8; 4]; 24] = [
 ];
 
 /// Finds the next plausible block after damaged data.
-fn resync(file: &File, from: u64, len: u64) -> io::Result<Option<u64>> {
+fn resync(file: &dyn Source, from: u64, len: u64) -> io::Result<Option<u64>> {
     let mut buf = vec![0u8; 4 << 20];
     let mut pos = from;
     while pos + 16 <= len {
-        let n = read_at(file, &mut buf, pos)?;
+        let n = file.read_at(&mut buf, pos)?;
         if n < 16 {
             return Ok(None);
         }
@@ -197,14 +213,18 @@ impl Mlv {
     pub fn open(path: &Path) -> Result<Mlv, String> {
         let path = first_chunk(path);
         let first = File::open(&path).map_err(|e| format!("Can't open {}: {e}", path.display()))?;
-        let mut files = vec![first];
+        let mut files: Vec<Box<dyn Source>> = vec![Box::new(first)];
         for n in 0..100 {
             match File::open(chunk_path(&path, n)) {
-                Ok(f) => files.push(f),
+                Ok(f) => files.push(Box::new(f)),
                 Err(_) => break,
             }
         }
+        Mlv::from_sources(path, files)
+    }
 
+    /// Opens a recording that isn't necessarily a file. `path` is only a name.
+    pub fn from_sources(path: PathBuf, files: Vec<Box<dyn Source>>) -> Result<Mlv, String> {
         let mut m = Mlv {
             path,
             files,
@@ -238,12 +258,12 @@ impl Mlv {
     }
 
     fn scan(&mut self, chunk: usize, class: &mut Option<u16>) -> Result<(), String> {
-        let len = self.files[chunk].metadata().map_err(|e| e.to_string())?.len();
+        let len = self.files[chunk].size().map_err(|e| e.to_string())?;
         let mut pos = 0u64;
         // Covers every fixed-size header we use, including the 192-byte RAWI.
         let mut b = [0u8; 256];
         while pos + 16 <= len {
-            let n = read_at(&self.files[chunk], &mut b, pos).map_err(|e| e.to_string())?;
+            let n = self.files[chunk].read_at(&mut b, pos).map_err(|e| e.to_string())?;
             let tag: [u8; 4] = b[..4].try_into().unwrap();
             let size = u32_at(&b, 4) as u64;
             if pos == 0 && &tag != b"MLVI" {
@@ -255,7 +275,7 @@ impl Mlv {
             }
             if !KNOWN.contains(&&tag) || size < 16 {
                 self.warnings.push(format!("Damaged data at byte {pos}"));
-                match resync(&self.files[chunk], pos + 1, len).map_err(|e| e.to_string())? {
+                match resync(&*self.files[chunk], pos + 1, len).map_err(|e| e.to_string())? {
                     Some(p) => {
                         pos = p;
                         continue;
@@ -374,7 +394,7 @@ impl Mlv {
                 }
                 b"CURV" if self.curve.is_none() && size > 16 => {
                     let mut raw = vec![0u8; (size - 16).min(131_072) as usize];
-                    read_at(&self.files[chunk], &mut raw, pos + 16).map_err(|e| e.to_string())?;
+                    self.files[chunk].read_at(&mut raw, pos + 16).map_err(|e| e.to_string())?;
                     let mut lut: Vec<u16> =
                         raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                     lut.resize(65536, 0);
@@ -460,7 +480,7 @@ impl Mlv {
 
     pub fn read(&self, f: &FrameRef) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; f.size as usize];
-        let n = read_at(&self.files[f.chunk], &mut buf, f.offset).map_err(|e| e.to_string())?;
+        let n = self.files[f.chunk].read_at(&mut buf, f.offset).map_err(|e| e.to_string())?;
         if n < buf.len() { Err("unexpected end of file".into()) } else { Ok(buf) }
     }
 
