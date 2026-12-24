@@ -57,8 +57,8 @@ from an MLVApp checkout, and the fonts.
 ## Releasing
 
 Raise the version in `Cargo.toml`, write `docs/releases/<version>.md` and run the
-`build` workflow by hand with `release`. It builds Windows and macOS and leaves a
-draft release to check and publish.
+`build` workflow by hand with `windows-and-macos`. Then run the `release` workflow,
+which publishes the newest such build.
 
 ## Licence and credits
 

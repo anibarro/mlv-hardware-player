@@ -1,13 +1,13 @@
 name: build
 
-# Only by hand, for the systems that a change needs. "release" builds Windows and
-# macOS and puts both into a draft release, which is published by hand.
+# Only by hand, for the systems that a change needs. The release workflow publishes
+# what "windows-and-macos" builds.
 on:
   workflow_dispatch:
     inputs:
       system:
         type: choice
-        options: [macos-universal, windows-x64, linux-x64, all, release]
+        options: [macos-universal, windows-x64, linux-x64, all, windows-and-macos]
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: ${{ fromJSON(inputs.system == 'all' && '["windows-x64", "macos-universal", "linux-x64"]' || inputs.system == 'release' && '["windows-x64", "macos-universal"]' || format('["{0}"]', inputs.system)) }}
+        name: ${{ fromJSON(inputs.system == 'all' && '["windows-x64", "macos-universal", "linux-x64"]' || inputs.system == 'windows-and-macos' && '["windows-x64", "macos-universal"]' || format('["{0}"]', inputs.system)) }}
     # Macs with Apple processors are often not available.
     runs-on: ${{ matrix.name == 'windows-x64' && 'windows-latest' || matrix.name == 'macos-universal' && 'macos-26-intel' || 'ubuntu-22.04' }}
     env:
@@ -136,25 +136,3 @@ jobs:
         with:
           name: mlv-player-${{ matrix.name }}
           path: dist
-
-  draft:
-    if: inputs.system == 'release'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          path: built
-      - run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          mkdir files
-          mv built/mlv-player-windows-x64/mlv-player-setup.exe "files/MLV-Player-$version-Windows-Setup.exe"
-          mv "built/mlv-player-macos-universal/MLV Player for Mac.zip" "files/MLV-Player-$version-Mac.zip"
-          cp THIRD-PARTY-LICENSES.txt files/
-          gh release create "v$version" files/* --draft --target "$GITHUB_SHA" \
-            --title "MLV Player $version" --notes-file "docs/releases/$version.md"

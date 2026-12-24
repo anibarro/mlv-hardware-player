@@ -1,0 +1,47 @@
+name: release
+
+# Started by hand by the owner. Publishes the programs of the newest successful
+# "windows-and-macos" build, so nothing is built again.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Find the build
+        id: build
+        run: |
+          for run in $(gh api "repos/$GH_REPO/actions/workflows/build.yml/runs?status=success&event=workflow_dispatch&per_page=20" --jq '.workflow_runs[].id'); do
+            names=$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" --jq '.artifacts[] | select(.expired | not) | .name')
+            if grep -qx mlv-player-windows-x64 <<< "$names" && grep -qx mlv-player-macos-universal <<< "$names"; then
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              echo "sha=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)" >> "$GITHUB_OUTPUT"
+              exit
+            fi
+          done
+          echo "No build with both Windows and macOS" >&2
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.build.outputs.sha }}
+      - name: Publish
+        env:
+          RUN: ${{ steps.build.outputs.run }}
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          gh run download "$RUN" --dir built --name mlv-player-windows-x64 --name mlv-player-macos-universal
+          mkdir files
+          mv built/mlv-player-windows-x64/mlv-player-setup.exe "files/MLV-Player-$version-Windows-Setup.exe"
+          mv "built/mlv-player-macos-universal/MLV Player for Mac.zip" "files/MLV-Player-$version-Mac.zip"
+          cp THIRD-PARTY-LICENSES.txt files/
+          gh release create "v$version" files/* --target "$SHA" --title "MLV Player $version" \
+            --notes-file "docs/releases/$version.md"

@@ -148,6 +148,8 @@ the program.
   or without sound.
 - Crop, 3x1 and 1x3 modes, shown with the right proportions.
 - Damaged or cut-off recordings, as far as the data goes.
+- Clips whose first frames don't fit the rest, because the camera was still
+  switching modes. The player starts with the first good frame.
 
 The player has colour data for these Canon cameras: 5D Mark II, 5D Mark III,
 5D Mark IV, 5DS, 5DS R, 6D, 7D, 7D Mark II, 50D, 60D, 70D, 80D, 100D, 200D, 500D,
