@@ -57,8 +57,12 @@ from an MLVApp checkout, and the fonts.
 ## Releasing
 
 Raise the version in `Cargo.toml`, write `docs/releases/<version>.md` and run the
-`build` workflow by hand with `windows-and-macos`. Then run the `release` workflow,
-which publishes the newest such build.
+`build` workflow by hand with `windows-and-macos`. Then publish what it built:
+
+```
+gh run download RUN --name mlv-player-windows-x64 --name mlv-player-macos-universal
+gh release create v<version> FILES --target COMMIT --notes-file docs/releases/<version>.md
+```
 
 ## Licence and credits
 
