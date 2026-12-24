@@ -69,6 +69,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL", "NSUserDefaults"], optional = true }
 winit = { version = "0.30", default-features = false, optional = true }
 
+# Window borders on Wayland desktops that leave them to the program, and no
+# Wayland library needed where there is no Wayland.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"], optional = true }
+
 [profile.release]
 lto = "thin"
 strip = true
