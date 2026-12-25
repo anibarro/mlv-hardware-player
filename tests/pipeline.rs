@@ -3,7 +3,7 @@
 //! software one such as llvmpipe or WARP is fine.
 
 use mlvplay::color;
-use mlvplay::gpu::{Gpu, headless};
+use mlvplay::gpu::{Gpu, headless, headless_within, limits};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Auto, Curve, Demosaic, Fixes, Look};
 use mlvplay::synth::{self, Spec};
@@ -348,4 +348,31 @@ fn small_pictures_keep_highlights_white() {
         let (lo, hi) = (p[..3].iter().min().unwrap(), p[..3].iter().max().unwrap());
         assert!(*lo > 100 && hi - lo < 12, "{p:?}");
     }
+}
+
+/// What Mesa's driver for the Raspberry Pi 5 reports, as far as it is less than
+/// the defaults.
+#[test]
+fn works_within_the_limits_of_a_raspberry_pi() {
+    let pi = eframe::wgpu::Limits {
+        max_texture_dimension_1d: 4096,
+        max_texture_dimension_2d: 4096,
+        max_texture_dimension_3d: 4096,
+        max_compute_workgroup_storage_size: 16384,
+        max_compute_invocations_per_workgroup: 256,
+        max_storage_textures_per_shader_stage: 4,
+        max_uniform_buffer_binding_size: 1 << 27,
+        ..Default::default()
+    };
+    assert!(limits(&pi).check_limits(&pi));
+    let (_, device, queue) = headless_within(Some(&pi)).unwrap();
+    let dir = Temp::new("pi");
+    let clip = dir.clip(&plain());
+    let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+    gpu.set_clip(&clip).unwrap();
+    let f = clip.decode(1).unwrap();
+    gpu.upload(&f);
+    gpu.develop(&clip, &f, &Fixes::default());
+    let img = gpu.render_image(&clip, &linear(&clip), clip.mlv.width, clip.mlv.height).unwrap();
+    assert!(img == render(&clip, &Fixes::default(), &linear(&clip), 1));
 }

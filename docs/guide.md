@@ -76,13 +76,16 @@ get them. Leave the player open meanwhile.
 
 ## Installing on Linux
 
-One file runs on all common distributions with a 64 bit Intel or AMD processor,
-from about 2018 on: Ubuntu, Debian, Fedora, Mint, Arch, openSUSE and others. The
+One file runs on all common distributions from about 2018 on: Ubuntu, Debian,
+Fedora, Mint, Arch, openSUSE, Raspberry Pi OS (64 bit) and others. The
 exceptions are distributions without glibc, such as Alpine, and NixOS, which
 needs `appimage-run`.
 
-1. Download `MLV-Player-<version>-Linux.AppImage` from the
-   [latest release](https://github.com/anibarro/mlv-hardware-player/releases/latest).
+1. Download the file for your processor from the
+   [latest release](https://github.com/anibarro/mlv-hardware-player/releases/latest):
+   `MLV-Player-<version>-Linux.AppImage` for 64 bit Intel and AMD, or
+   `MLV-Player-<version>-Linux-ARM64.AppImage` for 64 bit ARM, such as the
+   Raspberry Pi 5.
 2. Allow it to run: right-click it, choose Properties and turn on
    **Executable as Program** (the name differs between desktops). Or in a
    terminal: `chmod +x MLV-Player-*.AppImage`
@@ -93,6 +96,15 @@ needs `appimage-run`.
 
 It needs no administrator: the player is copied to `~/.local/share/mlv-player`.
 To update, open the new version and click **Update the installed player**.
+
+**Thumbnails.** Once the player is installed, Raspberry Pi OS's file manager
+(PCManFM) shows thumbnails of your clips. Close all its windows and open it again
+after installing. File managers that use the same thumbnail system may show them
+too, but this hasn't been tried, and GNOME's and KDE's probably don't.
+
+**Raspberry Pi 5.** Its graphics chip is much weaker than a computer's, so the
+player starts there with Demosaic set to Good. If clips don't play smoothly, set it
+to Fast in the Adjust panel. Clips wider or higher than 4096 pixels don't open.
 
 **Removing it.** Right-click MLV Player in the applications menu and choose
 **Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.
@@ -195,7 +207,7 @@ use MLVApp's data and haven't been tried.
 - Dual ISO clips can keep a few coloured specks on bright edges.
 - On Windows, File Explorer sees only the first file of a split recording, so the
   length is left out for files close to 4 GB.
-- On Linux, file managers show no thumbnails or clip details.
+- On Linux, file managers show no clip details, and only some show thumbnails.
 - Finder adds black bars to the thumbnails on macOS 15.
 - The programs aren't signed by Microsoft or notarised by Apple, hence the
   warnings when you first open them.

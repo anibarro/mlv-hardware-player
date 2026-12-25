@@ -13,6 +13,8 @@ const START: &str = "AppRun";
 const PLAYER: &str = "mlv-player";
 const MENU: &str = "applications/mlv-player.desktop";
 const TYPE: &str = "mime/packages/mlv-player.xml";
+/// Tells file managers how to make thumbnails.
+const THUMBNAILS: &str = "thumbnailers/mlv-player.thumbnailer";
 const ICONS: [(&str, &[u8]); 2] = [
     ("icons/hicolor/256x256/apps/mlv-player.png", include_bytes!("../assets/icon.png")),
     ("icons/hicolor/scalable/apps/mlv-player.svg", include_bytes!("../assets/icon.svg")),
@@ -87,9 +89,9 @@ fn quote(path: &Path) -> Result<String> {
     Ok(format!("\"{word}\""))
 }
 
-fn menu_entry(start: &Path) -> Result<String> {
-    let start = quote(start)?;
-    Ok(include_str!("../linux/mlv-player.desktop").replace("Exec=mlv-player", &format!("Exec={start}")))
+/// Fills in where the player is.
+fn entry(text: &str, start: &Path) -> Result<String> {
+    Ok(text.replace("Exec=mlv-player", &format!("Exec={}", quote(start)?)))
 }
 
 /// Tells the desktop about the change. Desktops without one of these programs
@@ -133,7 +135,12 @@ pub fn install() -> Result<()> {
         write(&data.join(path), icon)?;
     }
     write(&data.join(TYPE), include_bytes!("../linux/mlv-player.xml"))?;
-    write(&data.join(MENU), menu_entry(&to.join(START))?.as_bytes())?;
+    for (path, text) in [
+        (THUMBNAILS, include_str!("../linux/mlv-player.thumbnailer")),
+        (MENU, include_str!("../linux/mlv-player.desktop")),
+    ] {
+        write(&data.join(path), entry(text, &to.join(START))?.as_bytes())?;
+    }
     refresh(&data);
     Ok(())
 }
@@ -143,7 +150,7 @@ pub fn uninstall() -> Result<()> {
     if !dir.join(PLAYER).exists() {
         return Err("MLV Player isn't installed".into());
     }
-    for path in ICONS.map(|i| i.0).into_iter().chain([MENU, TYPE]) {
+    for path in ICONS.map(|i| i.0).into_iter().chain([MENU, TYPE, THUMBNAILS]) {
         let _ = std::fs::remove_file(data.join(path));
     }
     refresh(&data);
@@ -164,7 +171,7 @@ mod tests {
     fn menu_entry_survives_odd_folders() {
         assert_eq!(quote(Path::new("/home/a b/100%")).unwrap(), "\"/home/a b/100%%\"");
         assert_eq!(quote(Path::new(r"/a$b\c")).unwrap(), r#""/a\\$b\\\\c""#);
-        let e = menu_entry(Path::new("/x/AppRun")).unwrap();
+        let e = entry(include_str!("../linux/mlv-player.desktop"), Path::new("/x/AppRun")).unwrap();
         assert!(e.contains("Exec=\"/x/AppRun\" %f\n") && e.contains("Exec=\"/x/AppRun\" --uninstall\n"), "{e}");
     }
 }

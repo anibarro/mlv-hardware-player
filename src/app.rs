@@ -62,7 +62,7 @@ fn open_window(file: Option<PathBuf>, screen: StartScreen) -> Result<(), String>
     }));
     setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
         label: Some("player"),
-        required_limits: gpu::limits(adapter),
+        required_limits: gpu::limits(&adapter.limits()),
         ..Default::default()
     });
     let options = eframe::NativeOptions {
@@ -242,6 +242,8 @@ struct App {
     loaded: Option<Loaded>,
     audio: Option<Audio>,
     fixes: Fixes,
+    /// Lighter on a slow graphics card.
+    first_fixes: Fixes,
     look: Look,
     lut: Option<Arc<Lut>>,
     looping: bool,
@@ -272,6 +274,10 @@ impl App {
     fn new(cc: &eframe::CreationContext, file: Option<PathBuf>, start_screen: StartScreen) -> Result<App, String> {
         let rs = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
         let info = rs.adapter.get_info();
+        let mut fixes = Fixes::default();
+        if gpu::is_slow(&info) {
+            fixes.demosaic = Demosaic::Malvar;
+        }
         ui::apply(&cc.egui_ctx);
         let logo = icon_data();
         let logo = egui::ColorImage::from_rgba_unmultiplied([logo.width as usize, logo.height as usize], &logo.rgba);
@@ -289,7 +295,8 @@ impl App {
             loading: None,
             loaded: None,
             audio,
-            fixes: Fixes::default(),
+            fixes,
+            first_fixes: fixes,
             look: Look::default(),
             lut: None,
             looping: true,
@@ -882,7 +889,7 @@ impl App {
             ui.columns(2, |c| {
                 let size = vec2(c[0].available_width(), 34.0);
                 if c[0].add_sized(size, egui::Button::new("Reset all")).clicked() {
-                    self.fixes = Fixes::default();
+                    self.fixes = self.first_fixes;
                     self.look = clip.as_ref().map_or(Look::default(), |c| c.default_look());
                 }
                 let save = c[1].add_enabled_ui(clip.is_some(), |ui| ui.add_sized(size, egui::Button::new("Save picture…"))).inner;

@@ -114,16 +114,23 @@ pub struct Gpu {
     draw_group: Option<wgpu::BindGroup>,
 }
 
-/// Limits to request: defaults, raised where large sensors need it.
-pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
-    let a = adapter.limits();
-    let d = wgpu::Limits::default();
+/// Limits to request from a graphics card with these: defaults, raised where
+/// large sensors need it. Small ones such as the Raspberry Pi's stay below the
+/// defaults, and asking for more than there is fails.
+pub fn limits(a: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
-        max_texture_dimension_2d: a.max_texture_dimension_2d.max(d.max_texture_dimension_2d),
-        max_storage_buffer_binding_size: a.max_storage_buffer_binding_size.max(d.max_storage_buffer_binding_size),
-        max_buffer_size: a.max_buffer_size.max(d.max_buffer_size),
-        ..d
+        max_texture_dimension_2d: a.max_texture_dimension_2d,
+        max_storage_buffer_binding_size: a.max_storage_buffer_binding_size,
+        max_buffer_size: a.max_buffer_size,
+        ..Default::default()
     }
+    .or_worse_values_from(a)
+}
+
+/// Whether the best demosaicing is too much for this graphics card to begin
+/// with. The Raspberry Pi's is called V3D.
+pub fn is_slow(info: &wgpu::AdapterInfo) -> bool {
+    info.name.starts_with("V3D")
 }
 
 /// Real GPUs first, and on Windows and Linux Vulkan before anything else.
@@ -149,6 +156,11 @@ pub fn backends() -> wgpu::Backends {
 
 /// A GPU without a window, for snapshots, exports and tests.
 pub fn headless() -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), String> {
+    headless_within(None)
+}
+
+/// The same, but pretending to be a graphics card with lower limits.
+pub fn headless_within(most: Option<&wgpu::Limits>) -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), String> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = backends();
     let instance = wgpu::Instance::new(desc);
@@ -156,7 +168,7 @@ pub fn headless() -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), Stri
     adapters.sort_by_key(|a| rank(&a.get_info()));
     let adapter = adapters.first().ok_or("no graphics card with Vulkan, Metal or DirectX 12 was found")?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: limits(adapter),
+        required_limits: limits(most.unwrap_or(&adapter.limits())),
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;

@@ -8,7 +8,8 @@ the graphics card. There is no import or conversion step.
 
 **[Download the latest version](https://github.com/anibarro/mlv-hardware-player/releases/latest)**
 for Windows (64 bit), for Mac (Apple and Intel processors, macOS 11 or later) or
-for Linux (64 bit Intel and AMD, one file for all common distributions).
+for Linux (one file for all common distributions; 64 bit Intel and AMD, or ARM such
+as the Raspberry Pi 5).
 The **[user guide](docs/guide.md)** explains how to install and use it.
 
 ## What it does
@@ -18,7 +19,8 @@ The **[user guide](docs/guide.md)** explains how to install and use it.
   merges dual ISO clips.
 - Adjusts exposure, white balance, contrast and colour while the clip plays, and
   loads `.cube` LUTs.
-- Shows thumbnails and clip details in File Explorer and Finder.
+- Shows thumbnails and clip details in File Explorer and Finder, and thumbnails in
+  several Linux file managers.
 - Steps by frame, zooms to actual pixels and saves a frame as PNG.
 
 LZMA, delta and JPEG 2000 compressed MLVs and `.mcraw` files don't open. See the
@@ -52,6 +54,7 @@ runs on other distributions too, is made with Docker on any of them:
 
 ```
 linux/make-appimage.sh MLV-Player-<version>-Linux.AppImage
+linux/make-appimage.sh MLV-Player-<version>-Linux-ARM64.AppImage aarch64
 ```
 
 The tests need a graphics
