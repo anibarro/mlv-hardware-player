@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=/bin/sh
+Exec=mlv-player --thumbnail %o --width %s %i
+MimeType=video/x-magic-lantern;

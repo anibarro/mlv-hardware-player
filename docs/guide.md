@@ -2,6 +2,7 @@
 
 - [Installing on Windows](#installing-on-windows)
 - [Installing on a Mac](#installing-on-a-mac)
+- [Installing on Linux](#installing-on-linux)
 - [Playing clips](#playing-clips)
 - [Keys](#keys)
 - [Picture adjustments](#picture-adjustments)
@@ -73,10 +74,48 @@ get them. Leave the player open meanwhile.
 
 **Removing it.** Move MLV Player from Applications to the Bin.
 
+## Installing on Linux
+
+One file runs on all common distributions from about 2018 on: Ubuntu, Debian,
+Fedora, Mint, Arch, openSUSE, Raspberry Pi OS (64 bit) and others. The
+exceptions are distributions without glibc, such as Alpine, and NixOS, which
+needs `appimage-run`.
+
+1. Download the file for your processor from the
+   [latest release](https://github.com/anibarro/mlv-hardware-player/releases/latest):
+   `MLV-Player-<version>-Linux.AppImage` for 64 bit Intel and AMD, or
+   `MLV-Player-<version>-Linux-ARM64.AppImage` for 64 bit ARM, such as the
+   Raspberry Pi 5.
+2. Allow it to run: right-click it, choose Properties and turn on
+   **Executable as Program** (the name differs between desktops). Or in a
+   terminal: `chmod +x MLV-Player-*.AppImage`
+3. Open it with a double click. It already plays clips now.
+4. Click **Install on this computer** to add it to your applications menu and to
+   open `.MLV` files with a double click. You can delete the downloaded file
+   afterwards.
+
+It needs no administrator: the player is copied to `~/.local/share/mlv-player`.
+To update, open the new version and click **Update the installed player**.
+
+**Thumbnails.** Once the player is installed, Raspberry Pi OS's file manager
+(PCManFM) shows thumbnails of your clips. Close all its windows and open it again
+after installing. File managers that use the same thumbnail system may show them
+too, but this hasn't been tried, and GNOME's and KDE's probably don't.
+
+**Raspberry Pi 5.** Its graphics chip is much weaker than a computer's, so the
+player starts there with Demosaic set to Good. If clips don't play smoothly, set it
+to Fast in the Adjust panel. Clips wider or higher than 4096 pixels don't open.
+
+**Removing it.** Right-click MLV Player in the applications menu and choose
+**Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.
+
+**From a script.** `--install` installs without opening a window, and
+`--uninstall --quiet` removes the player without asking.
+
 ## Playing clips
 
 Open a clip with a double click, with the folder button, or by dropping it on the
-window. A recording that is split into `.MLV`, `.M00`, `.M01` and so on plays as
+window (on Linux only with X11, not with Wayland). A recording that is split into `.MLV`, `.M00`, `.M01` and so on plays as
 one clip if the files are in the same folder. Open the `.MLV` file.
 
 The controls float over the picture and hide while a clip plays. Move the mouse
@@ -168,6 +207,7 @@ use MLVApp's data and haven't been tried.
 - Dual ISO clips can keep a few coloured specks on bright edges.
 - On Windows, File Explorer sees only the first file of a split recording, so the
   length is left out for files close to 4 GB.
+- On Linux, file managers show no clip details, and only some show thumbnails.
 - Finder adds black bars to the thumbnails on macOS 15.
 - The programs aren't signed by Microsoft or notarised by Apple, hence the
   warnings when you first open them.
@@ -184,6 +224,16 @@ $env:WGPU_BACKEND = "dx12"
 ```
 
 `vulkan` instead of `dx12` tries the other one.
+
+**The window doesn't open (Linux).** Start the file from a terminal to see why.
+
+- "No graphics card with Vulkan" means that the graphics driver lacks Vulkan. For
+  Intel and AMD, install `mesa-vulkan-drivers` (Ubuntu, Debian, Fedora),
+  `vulkan-radeon` or `vulkan-intel` (Arch), or `libvulkan_radeon` or
+  `libvulkan_intel` (openSUSE). For NVIDIA, install NVIDIA's own driver.
+- "Cannot mount AppImage" means that FUSE is missing. Add
+  `--appimage-extract-and-run --install` after the name of the file. The installed
+  player doesn't need FUSE.
 
 **No clip details in File Explorer.** Sign out of Windows and back in.
 
@@ -209,4 +259,5 @@ mlv-player --bench clip.MLV
 
 `mlv-player --help` lists all options. On Windows the program is in
 `%LOCALAPPDATA%\Programs\MLV Player`, on a Mac it is
-`/Applications/MLV Player.app/Contents/MacOS/mlv-player`.
+`/Applications/MLV Player.app/Contents/MacOS/mlv-player`, and on Linux
+`~/.local/share/mlv-player/AppRun`.

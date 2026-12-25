@@ -15,6 +15,8 @@ pub mod focus;
 pub mod gpu;
 #[cfg(all(windows, feature = "setup"))]
 pub mod install;
+#[cfg(all(target_os = "linux", feature = "player"))]
+pub mod linux;
 pub mod lj92;
 pub mod lut;
 #[cfg(all(target_os = "macos", feature = "player"))]
