@@ -186,7 +186,7 @@ impl Offline {
     fn render(&mut self, index: usize) -> Result<Vec<u8>, String> {
         let f = self.clip.decode(index)?;
         self.gpu.upload(&f);
-        self.gpu.develop(&self.clip, &f, &self.fixes);
+        self.gpu.develop(&self.clip, &f, &self.fixes, false);
         self.gpu.render_image(&self.clip, &self.look, self.size.0, self.size.1)
     }
 }
@@ -208,17 +208,24 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     let frames: Vec<_> = (0..count).map(|i| o.clip.decode(i)).collect::<Result<_, _>>()?;
     let one = t.elapsed().as_secs_f64() / count as f64;
     println!("decode: {:.1} ms per frame on one core", one * 1e3);
-    // Warm up, then time complete frames.
-    let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
-        o.gpu.upload(f);
-        o.gpu.develop(&o.clip, f, &o.fixes);
-        o.gpu.wait()
+    let mut time = |what: &str, fixes: &Fixes, half: bool| -> Result<(), String> {
+        let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
+            o.gpu.upload(f);
+            o.gpu.develop(&o.clip, f, fixes, half && Gpu::can_halve(&o.clip, f, fixes));
+            o.gpu.wait()
+        };
+        // Warm up, then time complete frames.
+        run(&frames[0])?;
+        let t = Instant::now();
+        frames.iter().try_for_each(&mut run)?;
+        let gpu = t.elapsed().as_secs_f64() / count as f64;
+        println!("upload and develop, {what}: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
+        Ok(())
     };
-    run(&frames[0])?;
-    let t = Instant::now();
-    frames.iter().try_for_each(&mut run)?;
-    let gpu = t.elapsed().as_secs_f64() / count as f64;
-    println!("upload and develop: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
+    for (name, demosaic) in [("fast", Demosaic::Bilinear), ("good", Demosaic::Malvar), ("best", Demosaic::Rcd)] {
+        time(name, &Fixes { demosaic, ..a.fixes }, false)?;
+    }
+    time("half size", &a.fixes, true)?;
     Ok(())
 }
 

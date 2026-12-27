@@ -63,6 +63,7 @@ fn open_window(file: Option<PathBuf>, screen: StartScreen) -> Result<(), String>
     setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
         label: Some("player"),
         required_limits: gpu::limits(&adapter.limits()),
+        required_features: gpu::features(adapter),
         ..Default::default()
     });
     let options = eframe::NativeOptions {
@@ -219,6 +220,8 @@ struct Loaded {
     clock: Clock,
     /// On the GPU now, and the fixes it was developed with.
     shown: Option<(Arc<Frame>, Fixes)>,
+    /// It was developed at half size, to keep up.
+    half: bool,
     error: Option<String>,
     /// Frames that could not be shown in time.
     late: u64,
@@ -244,6 +247,8 @@ struct App {
     fixes: Fixes,
     /// Lighter on a slow graphics card.
     first_fixes: Fixes,
+    /// The graphics card can't play clips at their full size.
+    slow: bool,
     look: Look,
     lut: Option<Arc<Lut>>,
     looping: bool,
@@ -275,7 +280,8 @@ impl App {
         let rs = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
         let info = rs.adapter.get_info();
         let mut fixes = Fixes::default();
-        if gpu::is_slow(&info) {
+        let slow = gpu::is_slow(&info);
+        if slow {
             fixes.demosaic = Demosaic::Malvar;
         }
         ui::apply(&cc.egui_ctx);
@@ -297,6 +303,7 @@ impl App {
             audio,
             fixes,
             first_fixes: fixes,
+            slow,
             look: Look::default(),
             lut: None,
             looping: true,
@@ -430,7 +437,7 @@ impl App {
         let mut clock = Clock::new(clip.mlv.fps);
         clock.seek(at);
         clock.set_playing(playing);
-        self.loaded = Some(Loaded { clip, decoder, clock, shown: None, error: None, late: 0 });
+        self.loaded = Some(Loaded { clip, decoder, clock, shown: None, half: false, error: None, late: 0 });
     }
 
     fn load_lut(&mut self, p: &Path) {
@@ -477,7 +484,7 @@ impl App {
         let r = g.set_clip(&l.clip).and_then(|_| {
             g.set_lut(self.lut.as_deref());
             g.upload(frame);
-            g.develop(&l.clip, frame, &self.fixes);
+            g.develop(&l.clip, frame, &self.fixes, false);
             save_png(path, &g.render_image(&l.clip, &self.look, w, h)?, w, h)
         });
         match r {
@@ -646,17 +653,21 @@ impl App {
         }
         l.decoder.request(want, playing, self.looping);
 
-        let stale = l.shown.as_ref().is_some_and(|(_, f)| *f != self.fixes);
+        // A paused or enlarged picture gets the full size. So does the best
+        // demosaicing, for those who prefer it to smooth playback.
+        let half = self.slow && playing && self.zoom < 1.0 && self.fixes.demosaic != Demosaic::Rcd;
+        let stale = l.shown.as_ref().is_some_and(|(_, f)| *f != self.fixes) || (l.half && !half);
         if fresh.is_some() || stale {
             let frame = fresh.clone().unwrap_or_else(|| l.shown.as_ref().unwrap().0.clone());
             if let (true, Some(s)) = (playing && fresh.is_some(), shown) {
                 l.late += frame.index.saturating_sub(s + 1).min(100) as u64;
             }
             let mut v = self.view.lock().unwrap();
-            if fresh.is_some() {
+            if fresh.is_some() || l.half {
                 v.gpu.upload(&frame);
             }
-            v.gpu.develop(&l.clip, &frame, &self.fixes);
+            l.half = half && Gpu::can_halve(&l.clip, &frame, &self.fixes);
+            v.gpu.develop(&l.clip, &frame, &self.fixes, l.half);
             l.shown = Some((frame, self.fixes));
         }
         if let Some(a) = &self.audio {
@@ -1105,7 +1116,10 @@ impl App {
         let mut rows = facts(&l.clip);
         let shown = l.shown.as_ref().map_or(0, |(f, _)| f.index + 1);
         rows.push(("Graphics", self.adapter.clone()));
-        rows.push(("Playback", format!("frame {shown}, {} ready, {} skipped", l.decoder.buffered(), l.late)));
+        rows.push(("Playback", {
+            let size = if l.half { ", half size" } else { "" };
+            format!("frame {shown}, {} ready, {} skipped{size}", l.decoder.buffered(), l.late)
+        }));
         let name = l.clip.mlv.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         egui::Area::new(egui::Id::unique("details")).fixed_pos(area.min + vec2(16.0, 16.0)).show(ui.ctx(), |ui| {
             ui::floating().inner_margin(16).show(ui, |ui| {

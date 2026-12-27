@@ -103,8 +103,10 @@ after installing. File managers that use the same thumbnail system may show them
 too, but this hasn't been tried, and GNOME's and KDE's probably don't.
 
 **Raspberry Pi 5.** Its graphics chip is much weaker than a computer's, so the
-player starts there with Demosaic set to Good. If clips don't play smoothly, set it
-to Fast in the Adjust panel. Clips wider or higher than 4096 pixels don't open.
+player shows clips at half their size while they play, and in full quality as soon
+as you pause. Pattern noise, Chroma smooth, Demosaic Best, dual ISO clips and
+zooming in need every pixel, so with those playback is much slower. Clips wider or
+higher than 4096 pixels don't open.
 
 **Removing it.** Right-click MLV Player in the applications menu and choose
 **Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.

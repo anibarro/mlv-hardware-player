@@ -148,6 +148,8 @@ struct State {
     ahead: usize,
     done: HashMap<usize, Result<Arc<Frame>, String>>,
     busy: HashSet<usize>,
+    /// Somebody asked for a frame that isn't ready.
+    missed: bool,
     quit: bool,
 }
 
@@ -159,7 +161,8 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// `wake` is called from worker threads whenever a frame is ready.
+    /// `wake` is called from worker threads when a frame is ready after
+    /// [`Decoder::get`] had none.
     pub fn new(clip: Arc<Clip>, wake: impl Fn() + Send + Sync + 'static) -> Decoder {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(2, 16);
         let frame_bytes = clip.mlv.width as usize * clip.mlv.height as usize * 2;
@@ -171,6 +174,7 @@ impl Decoder {
             ahead: window,
             done: HashMap::new(),
             busy: HashSet::new(),
+            missed: false,
             quit: false,
         };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
@@ -199,7 +203,10 @@ impl Decoder {
     }
 
     pub fn get(&self, index: usize) -> Option<Result<Arc<Frame>, String>> {
-        self.shared.0.lock().unwrap().done.get(&index).cloned()
+        let mut s = self.shared.0.lock().unwrap();
+        let found = s.done.get(&index).cloned();
+        s.missed = found.is_none();
+        found
     }
 
     /// Newest decoded frame in `after < i <= upto`.
@@ -254,8 +261,10 @@ fn worker(clip: &Clip, shared: &(Mutex<State>, Condvar), wake: &dyn Fn()) {
         s = shared.0.lock().unwrap();
         s.busy.remove(&i);
         s.done.insert(i, r);
-        drop(s);
-        wake();
-        s = shared.0.lock().unwrap();
+        if s.missed {
+            drop(s);
+            wake();
+            s = shared.0.lock().unwrap();
+        }
     }
 }
