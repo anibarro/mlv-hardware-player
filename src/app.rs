@@ -247,8 +247,10 @@ struct App {
     fixes: Fixes,
     /// Lighter on a slow graphics card.
     first_fixes: Fixes,
-    /// The graphics card can't play clips at their full size.
+    /// The graphics card needs lighter defaults.
     slow: bool,
+    /// Develop at half size while playing, to keep up on a slow computer.
+    half_size: bool,
     look: Look,
     lut: Option<Arc<Lut>>,
     looping: bool,
@@ -305,6 +307,7 @@ impl App {
             fixes,
             first_fixes: fixes,
             slow,
+            half_size: slow,
             look: Look { rebuild_highlights: !slow, ..Look::default() },
             lut: None,
             looping: true,
@@ -661,9 +664,8 @@ impl App {
         }
         l.decoder.request(want, playing, self.looping);
 
-        // A paused or enlarged picture gets the full size. So does the best
-        // demosaicing, for those who prefer it to smooth playback.
-        let half = self.slow && playing && self.zoom < 1.0 && self.fixes.demosaic != Demosaic::Rcd;
+        // A paused or enlarged picture gets the full size.
+        let half = self.half_size && playing && self.zoom < 1.0;
         let stale = l.shown.as_ref().is_some_and(|(_, f)| *f != self.fixes) || (l.half && !half);
         if fresh.is_some() || stale {
             let frame = fresh.clone().unwrap_or_else(|| l.shown.as_ref().unwrap().0.clone());
@@ -904,11 +906,12 @@ impl App {
     fn adjust_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let clip = self.loaded.as_ref().map(|l| l.clip.clone());
-        egui::Panel::bottom("adjust buttons").frame(egui::Frame::NONE.inner_margin(16)).show(ui, |ui| {
+        egui::Panel::bottom("adjust buttons").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
             ui.columns(2, |c| {
                 let size = vec2(c[0].available_width(), 34.0);
                 if c[0].add_sized(size, egui::Button::new("Reset all")).clicked() {
                     self.fixes = self.first_fixes;
+                    self.half_size = self.slow;
                     self.look = self.first_look(clip.as_deref());
                 }
                 let save = c[1].add_enabled_ui(clip.is_some(), |ui| ui.add_sized(size, egui::Button::new("Save picture…"))).inner;
@@ -917,14 +920,14 @@ impl App {
                 }
             });
         });
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 14, bottom: 8 });
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 4 });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 frame.show(ui, |ui| {
                     self.adjust_picture(ui, clip.as_deref());
-                    ui.add_space(8.0);
+                    ui.add_space(3.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(3.0);
                     self.adjust_fixes(ui, clip.as_deref());
                 });
             });
@@ -1035,6 +1038,8 @@ impl App {
             ui::label(ui, "Demosaic");
             ui::choice(ui, &mut f.demosaic, &[(Demosaic::Bilinear, "Fast"), (Demosaic::Malvar, "Good"), (Demosaic::Rcd, "Best")]);
         });
+        ui::switch_row(ui, &mut self.half_size, "Play at half size", "", |_| {})
+            .on_hover_text("Smoother on a slow computer. Full quality as soon as you pause.");
         if load_dark {
             self.pick(&ctx, Pick::Dark);
         }

@@ -103,12 +103,9 @@ after installing. File managers that use the same thumbnail system may show them
 too, but this hasn't been tried, and GNOME's and KDE's probably don't.
 
 **Raspberry Pi 5.** Its graphics chip is much weaker than a computer's, so the
-player shows clips at half their size while they play, and in full quality as soon
-as you pause. Pattern noise, Chroma smooth, Demosaic Best, dual ISO clips and
-zooming in need every pixel, so with those playback is much slower. Clips wider or
-higher than 4096 pixels don't open. To keep playback light, the player starts there
-with Sensor fixes and Rebuild clipped highlights off and Demosaic on Fast. If you see
-regular dots, or stripes in a dual ISO clip, turn Sensor fixes on.
+player starts there with **Play at half size** on, Sensor fixes and Rebuild clipped
+highlights off, and Demosaic on Fast. If you see regular dots, or stripes in a dual
+ISO clip, turn Sensor fixes on. Clips wider or higher than 4096 pixels don't open.
 
 **Removing it.** Right-click MLV Player in the applications menu and choose
 **Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.
@@ -179,6 +176,11 @@ frame as PNG.
 
 Press `X` to compare the picture with and without them. **Demosaic** sets how full
 colour is made from the raw data: Fast (bilinear), Good (Malvar) or Best (RCD).
+
+**Play at half size** makes playback smoother on a slow computer: clips play at half
+their width and height, and turn to full quality as soon as you pause. Pattern noise,
+Chroma smooth, dual ISO clips and zooming to actual pixels need every pixel, so with
+those clips play at full size. It is off at first, except on the Raspberry Pi 5.
 
 MLVApp's 283 focus pixel maps are built in. For a video mode without one, the
 player computes the positions. If dots remain, put a `.fpm` map from Magic
