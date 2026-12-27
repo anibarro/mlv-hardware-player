@@ -106,7 +106,9 @@ too, but this hasn't been tried, and GNOME's and KDE's probably don't.
 player shows clips at half their size while they play, and in full quality as soon
 as you pause. Pattern noise, Chroma smooth, Demosaic Best, dual ISO clips and
 zooming in need every pixel, so with those playback is much slower. Clips wider or
-higher than 4096 pixels don't open.
+higher than 4096 pixels don't open. To keep playback light, the player starts there
+with Sensor fixes and Rebuild clipped highlights off and Demosaic on Fast. If you see
+regular dots, or stripes in a dual ISO clip, turn Sensor fixes on.
 
 **Removing it.** Right-click MLV Player in the applications menu and choose
 **Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.

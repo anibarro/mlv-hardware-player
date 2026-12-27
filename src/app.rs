@@ -282,7 +282,8 @@ impl App {
         let mut fixes = Fixes::default();
         let slow = gpu::is_slow(&info);
         if slow {
-            fixes.demosaic = Demosaic::Malvar;
+            fixes.enabled = false;
+            fixes.demosaic = Demosaic::Bilinear;
         }
         ui::apply(&cc.egui_ctx);
         let logo = icon_data();
@@ -304,7 +305,7 @@ impl App {
             fixes,
             first_fixes: fixes,
             slow,
-            look: Look::default(),
+            look: Look { rebuild_highlights: !slow, ..Look::default() },
             lut: None,
             looping: true,
             volume: 1.0,
@@ -323,6 +324,13 @@ impl App {
             app.open(&cc.egui_ctx, f);
         }
         Ok(app)
+    }
+
+    /// Where the look of this clip starts, and what "Reset all" goes back to.
+    fn first_look(&self, clip: Option<&Clip>) -> Look {
+        let mut look = clip.map_or(Look::default(), |c| c.default_look());
+        look.rebuild_highlights &= !self.slow;
+        look
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -410,7 +418,7 @@ impl App {
             }
             v.clip = Some(clip.clone());
         }
-        self.look = Look { use_lut: self.look.use_lut, curve: self.look.curve, ..clip.default_look() };
+        self.look = Look { use_lut: self.look.use_lut, curve: self.look.curve, ..self.first_look(Some(&clip)) };
         self.zoom = 0.0;
         let name = clip.mlv.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - MLV Player")));
@@ -901,7 +909,7 @@ impl App {
                 let size = vec2(c[0].available_width(), 34.0);
                 if c[0].add_sized(size, egui::Button::new("Reset all")).clicked() {
                     self.fixes = self.first_fixes;
-                    self.look = clip.as_ref().map_or(Look::default(), |c| c.default_look());
+                    self.look = self.first_look(clip.as_deref());
                 }
                 let save = c[1].add_enabled_ui(clip.is_some(), |ui| ui.add_sized(size, egui::Button::new("Save picture…"))).inner;
                 if save.on_hover_text("Current frame as PNG (S)").clicked() {
@@ -925,7 +933,7 @@ impl App {
 
     fn adjust_picture(&mut self, ui: &mut egui::Ui, clip: Option<&Clip>) {
         let ctx = ui.ctx().clone();
-        let start = clip.map_or(Look::default(), |c| c.default_look());
+        let start = self.first_look(clip);
         let l = &mut self.look;
         let plain = |name, range, reset| ui::Value { name, range, reset, step: 0.01, suffix: "", colors: None };
         ui.heading("Picture");
