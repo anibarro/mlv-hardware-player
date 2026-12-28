@@ -9,7 +9,7 @@ the graphics card. There is no import or conversion step.
 **[Download the latest version](https://github.com/anibarro/mlv-hardware-player/releases/latest)**
 for Windows (64 bit), for Mac (Apple and Intel processors, macOS 11 or later) or
 for Linux (one file for all common distributions; 64 bit Intel and AMD, or ARM such
-as the Raspberry Pi 5).
+as the Raspberry Pi 5 with the 64 bit system).
 The **[user guide](docs/guide.md)** explains how to install and use it.
 
 ## What it does
@@ -66,11 +66,14 @@ from an MLVApp checkout, and the fonts.
 
 ## Releasing
 
-Raise the version in `Cargo.toml`, write `docs/releases/<version>.md` and run the
-`build` workflow by hand with `windows-and-macos`. Then publish what it built:
+Raise the version in `Cargo.toml` and write `docs/releases/<version>.md`. Build all
+programs from one commit: the Linux files as above, and Windows and macOS with the
+`build` workflow, started by hand with `windows-and-macos`. To save the Windows part,
+build the setup program with MinGW on Linux (`--target x86_64-pc-windows-gnu`) and
+start the workflow with `macos-universal`. Then publish the files:
 
 ```
-gh run download RUN --name mlv-player-windows-x64 --name mlv-player-macos-universal
+gh run download RUN
 gh release create v<version> FILES --target COMMIT --notes-file docs/releases/<version>.md
 ```
 

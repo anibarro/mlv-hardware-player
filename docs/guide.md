@@ -102,7 +102,7 @@ To update, open the new version and click **Update the installed player**.
 after installing. File managers that use the same thumbnail system may show them
 too, but this hasn't been tried, and GNOME's and KDE's probably don't.
 
-**Raspberry Pi 5.** Its graphics chip is much weaker than a computer's, so the
+**Raspberry Pi 5.** It needs the 64 bit version of Raspberry Pi OS. Its graphics chip is much weaker than a computer's, so the
 player starts there with **Play at half size** on, Sensor fixes and Rebuild clipped
 highlights off, and Demosaic on Fast. If you see regular dots, or stripes in a dual
 ISO clip, turn Sensor fixes on. Clips wider or higher than 4096 pixels don't open.
@@ -125,7 +125,8 @@ full screen. In a narrow window some buttons disappear, but their keys still wor
 
 If the computer can't keep up, the player skips frames so that sound stays in
 sync. The clip details (`I`) show how many were skipped and which graphics card
-is used. Setting Demosaic to Fast in the Adjust panel lightens the work.
+is used. **Play at half size** and Demosaic on Fast, both in the Adjust panel, lighten
+the work.
 
 ## Keys
 
@@ -214,6 +215,8 @@ use MLVApp's data and haven't been tried.
 - On Windows, File Explorer sees only the first file of a split recording, so the
   length is left out for files close to 4 GB.
 - On Linux, file managers show no clip details, and only some show thumbnails.
+- On a Raspberry Pi, the player needs the 64 bit Raspberry Pi OS and has been tried
+  on the Raspberry Pi 5 only.
 - Finder adds black bars to the thumbnails on macOS 15.
 - The programs aren't signed by Microsoft or notarised by Apple, hence the
   warnings when you first open them.
@@ -237,6 +240,9 @@ $env:WGPU_BACKEND = "dx12"
   Intel and AMD, install `mesa-vulkan-drivers` (Ubuntu, Debian, Fedora),
   `vulkan-radeon` or `vulkan-intel` (Arch), or `libvulkan_radeon` or
   `libvulkan_intel` (openSUSE). For NVIDIA, install NVIDIA's own driver.
+- "exec: ... not found" on a Raspberry Pi means that it runs the 32 bit Raspberry Pi
+  OS. The player needs the 64 bit one. `dpkg --print-architecture` shows `arm64` there,
+  and `armhf` on the 32 bit system.
 - "Cannot mount AppImage" means that FUSE is missing. Add
   `--appimage-extract-and-run --install` after the name of the file. The installed
   player doesn't need FUSE.
