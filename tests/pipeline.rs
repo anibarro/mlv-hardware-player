@@ -3,7 +3,7 @@
 //! software one such as llvmpipe or WARP is fine.
 
 use mlvplay::color;
-use mlvplay::gpu::{Gpu, headless};
+use mlvplay::gpu::{Gpu, headless, headless_within, limits};
 use mlvplay::player::Clip;
 use mlvplay::settings::{Auto, Curve, Demosaic, Fixes, Look};
 use mlvplay::synth::{self, Spec};
@@ -54,7 +54,7 @@ fn render(clip: &Clip, fixes: &Fixes, look: &Look, index: usize) -> Vec<u8> {
     gpu.set_clip(clip).unwrap();
     let f = clip.decode(index).unwrap();
     gpu.upload(&f);
-    gpu.develop(clip, &f, fixes);
+    gpu.develop(clip, &f, fixes, false);
     gpu.render_image(clip, look, clip.mlv.width, clip.mlv.height).unwrap()
 }
 
@@ -311,7 +311,7 @@ fn thumbnail_matches_the_player() {
         gpu.set_clip(&clip).unwrap();
         let f = clip.decode(1).unwrap();
         gpu.upload(&f);
-        gpu.develop(&clip, &f, &Fixes::default());
+        gpu.develop(&clip, &f, &Fixes::default(), false);
         let full = gpu.render_image(&clip, &clip.default_look(), t.width, t.height).unwrap();
         let db = psnr(&t.rgba, &full);
         assert!(db > 24.0, "{db} for {spec:?}");
@@ -341,11 +341,78 @@ fn small_pictures_keep_highlights_white() {
     f.samples = mlvplay::decode::Samples::Unpacked(px.collect());
     f.bits = 16;
     gpu.upload(&f);
-    gpu.develop(&clip, &f, &Fixes { enabled: false, ..Fixes::default() });
+    gpu.develop(&clip, &f, &Fixes { enabled: false, ..Fixes::default() }, false);
     // One pixel for a pair of stripes.
     let img = gpu.render_image(&clip, &look, w as u32 / 16, h as u32 / 16).unwrap();
     for p in img.chunks_exact(4) {
         let (lo, hi) = (p[..3].iter().min().unwrap(), p[..3].iter().max().unwrap());
         assert!(*lo > 100 && hi - lo < 12, "{p:?}");
+    }
+}
+
+/// What Mesa's driver for the Raspberry Pi 5 reports, as far as it is less than
+/// the defaults.
+#[test]
+fn works_within_the_limits_of_a_raspberry_pi() {
+    let pi = eframe::wgpu::Limits {
+        max_texture_dimension_1d: 4096,
+        max_texture_dimension_2d: 4096,
+        max_texture_dimension_3d: 4096,
+        max_compute_workgroup_storage_size: 16384,
+        max_compute_invocations_per_workgroup: 256,
+        max_storage_textures_per_shader_stage: 4,
+        max_uniform_buffer_binding_size: 1 << 27,
+        ..Default::default()
+    };
+    assert!(limits(&pi).check_limits(&pi));
+    let shared = eframe::wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    let (_, device, queue) = headless_within(Some(&pi), shared).unwrap();
+    assert!(device.features().contains(shared));
+    let dir = Temp::new("pi");
+    let clip = dir.clip(&plain());
+    let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+    gpu.set_clip(&clip).unwrap();
+    let fixes = Fixes::default();
+    // More frames than there are buffers to take turns with, some without
+    // waiting for the one before.
+    for i in [0, 1, 2, 0, 2, 1] {
+        for i in [(i + 1) % 3, i] {
+            let f = clip.decode(i).unwrap();
+            gpu.upload(&f);
+            gpu.develop(&clip, &f, &fixes, false);
+        }
+        let img = gpu.render_image(&clip, &linear(&clip), clip.mlv.width, clip.mlv.height).unwrap();
+        assert!(img == render(&clip, &fixes, &linear(&clip), i), "frame {i}");
+    }
+}
+
+/// Small enough not to need any of the pixels that half size leaves out.
+#[test]
+fn half_size_matches_full_size() {
+    let dir = Temp::new("half");
+    let shrink = |clip: &Clip, fixes: &Fixes, half: bool| {
+        let (_, device, queue) = headless().unwrap();
+        let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_clip(clip).unwrap();
+        let f = clip.decode(1).unwrap();
+        assert!(Gpu::can_halve(clip, &f, fixes));
+        gpu.upload(&f);
+        gpu.develop(clip, &f, fixes, half);
+        gpu.render_image(clip, &linear(clip), clip.mlv.width / 4, clip.mlv.height / 4).unwrap()
+    };
+    for (bits, lossless) in [(14, true), (12, false), (10, false)] {
+        let clean = Spec { bits, lossless, ..plain() };
+        let clip = dir.clip(&clean);
+        let fixes = Fixes::default();
+        let p = psnr(&shrink(&clip, &fixes, true), &shrink(&clip, &fixes, false));
+        println!("{bits} bit: {p:.1} dB");
+        assert!(p > 33.0, "{bits} bit: {p:.1} dB");
+        // Focus and hot pixels are repaired there too.
+        let clip = dir.clip(&Spec { focus_pixels: true, hot_pixels: 40, ..clean });
+        let full = shrink(&clip, &fixes, false);
+        let p = psnr(&shrink(&clip, &fixes, true), &full);
+        let off = psnr(&shrink(&clip, &Fixes { enabled: false, ..fixes }, true), &full);
+        println!("repaired {p:.1} dB, untouched {off:.1} dB");
+        assert!(p > 33.0 && p > off + 1.0, "repaired {p:.1} dB, untouched {off:.1} dB");
     }
 }

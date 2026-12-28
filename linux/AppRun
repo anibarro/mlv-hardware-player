@@ -1,0 +1,28 @@
+#!/bin/sh
+# Starts the player with the libraries of the system, because those fit its
+# graphics driver and sound server. The folders in lib/ hold what a system may
+# lack. A folder is used when the system misses any library in it.
+here=$(dirname "$(readlink -f "$0")")
+cpu=$(uname -m)
+case $cpu in aarch64) kind=AArch64 ;; *) kind=x86-64 ;; esac
+known=$(ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null)
+
+in_system() {
+  case $known in *"$1 (libc6,$kind"*) return 0 ;; esac
+  for dir in /usr/lib64 "/usr/lib/$cpu-linux-gnu" "/lib/$cpu-linux-gnu" /lib64; do
+    [ -e "$dir/$1" ] && return 0
+  done
+  # Where there is a separate /usr/lib64, this one is for 32 bit.
+  { [ ! -e /usr/lib64 ] || [ /usr/lib64 -ef /usr/lib ]; } && [ -e "/usr/lib/$1" ]
+}
+
+for group in "$here"/lib/*; do
+  for lib in "$group"/*; do
+    if ! in_system "${lib##*/}"; then
+      LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$group
+      export LD_LIBRARY_PATH
+      break
+    fi
+  done
+done
+exec "$here/mlv-player" "$@"

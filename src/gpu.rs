@@ -10,6 +10,8 @@ use crate::settings::{Auto, Curve, Demosaic, Fixes, Look};
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
 use wgpu::TextureFormat as Tf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -33,6 +35,7 @@ struct RawParams {
 const DARK_FRAME: u32 = 1;
 const STRIPES: u32 = 2;
 const DUAL_ISO: u32 = 4;
+const REPAIR: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -51,6 +54,8 @@ struct ViewParams {
     rebuild: u32,
     lut_size: f32,
     to_linear: u32,
+    quick: u32,
+    padding: [u32; 3],
 }
 
 /// Which part of the frame to draw, and over how many screen pixels.
@@ -80,6 +85,7 @@ struct Pipelines {
     rcd_green: wgpu::ComputePipeline,
     rcd_diagonal: wgpu::ComputePipeline,
     rcd_finish: wgpu::ComputePipeline,
+    half_size: wgpu::ComputePipeline,
 }
 
 /// Everything sized for one clip.
@@ -90,7 +96,11 @@ struct Images {
     directions: wgpu::TextureView,
     half_rgb: wgpu::TextureView,
     rgb: wgpu::TextureView,
+    /// For playing on a slow graphics card, and whether it holds the picture.
+    small: wgpu::TextureView,
+    use_small: bool,
     recorded: wgpu::Buffer,
+    shared: Option<Shared>,
     dark: Option<wgpu::Buffer>,
     mask: wgpu::Buffer,
     mask_count: usize,
@@ -114,15 +124,70 @@ pub struct Gpu {
     draw_group: Option<wgpu::BindGroup>,
 }
 
-/// Limits to request: defaults, raised where large sensors need it.
-pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
-    let a = adapter.limits();
-    let d = wgpu::Limits::default();
+/// Limits to request from a graphics card with these: defaults, raised where
+/// large sensors need it. Small ones such as the Raspberry Pi's stay below the
+/// defaults, and asking for more than there is fails.
+pub fn limits(a: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
-        max_texture_dimension_2d: a.max_texture_dimension_2d.max(d.max_texture_dimension_2d),
-        max_storage_buffer_binding_size: a.max_storage_buffer_binding_size.max(d.max_storage_buffer_binding_size),
-        max_buffer_size: a.max_buffer_size.max(d.max_buffer_size),
-        ..d
+        max_texture_dimension_2d: a.max_texture_dimension_2d,
+        max_storage_buffer_binding_size: a.max_storage_buffer_binding_size,
+        max_buffer_size: a.max_buffer_size,
+        ..Default::default()
+    }
+    .or_worse_values_from(a)
+}
+
+/// Whether the best demosaicing is too much for this graphics card to begin
+/// with. The Raspberry Pi's is called V3D.
+pub fn is_slow(info: &wgpu::AdapterInfo) -> bool {
+    info.name.starts_with("V3D")
+}
+
+/// Optional abilities to request. With this one, recorded frames go straight
+/// into memory that the graphics chip reads, see [`Shared`].
+pub fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if is_slow(&adapter.get_info()) { adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS } else { wgpu::Features::empty() }
+}
+
+/// Buffers that the processor fills and the graphics chip reads in place, for
+/// chips that share the computer's memory. It saves a copy of every frame. On
+/// the Raspberry Pi 5 pictures also came out with their upper part from one
+/// frame and the rest from another, as if they were developed before that copy
+/// was complete. Taking turns, no frame is written over one still in use.
+#[derive(Default)]
+struct Shared {
+    idle: Vec<(wgpu::Buffer, Arc<AtomicBool>)>,
+}
+
+impl Shared {
+    fn buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("recorded, shared"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        })
+    }
+
+    /// One that is ready to be written, the longest unused first.
+    fn take(&mut self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        if self.idle.len() < 2 {
+            return Shared::buffer(device, size);
+        }
+        if !self.idle[0].1.load(Ordering::Acquire) {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let (buffer, ready) = self.idle.remove(0);
+        // Mapping only fails when the device is lost.
+        if ready.load(Ordering::Acquire) { buffer } else { Shared::buffer(device, size) }
+    }
+
+    /// Becomes ready once the graphics chip has finished with it.
+    fn give_back(&mut self, buffer: wgpu::Buffer) {
+        let ready = Arc::new(AtomicBool::new(false));
+        let done = ready.clone();
+        buffer.map_async(wgpu::MapMode::Write, .., move |r| done.store(r.is_ok(), Ordering::Release));
+        self.idle.push((buffer, ready));
     }
 }
 
@@ -149,6 +214,12 @@ pub fn backends() -> wgpu::Backends {
 
 /// A GPU without a window, for snapshots, exports and tests.
 pub fn headless() -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), String> {
+    headless_within(None, wgpu::Features::empty())
+}
+
+/// The same, but pretending to be a graphics card with lower limits, and with
+/// these features as far as it has them.
+pub fn headless_within(most: Option<&wgpu::Limits>, extra: wgpu::Features) -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), String> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = backends();
     let instance = wgpu::Instance::new(desc);
@@ -156,7 +227,8 @@ pub fn headless() -> Result<(wgpu::AdapterInfo, wgpu::Device, wgpu::Queue), Stri
     adapters.sort_by_key(|a| rank(&a.get_info()));
     let adapter = adapters.first().ok_or("no graphics card with Vulkan, Metal or DirectX 12 was found")?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: limits(adapter),
+        required_limits: limits(most.unwrap_or(&adapter.limits())),
+        required_features: features(adapter) | adapter.features() & extra,
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;
@@ -207,6 +279,7 @@ impl Gpu {
             rcd_green: compute("rcd_green"),
             rcd_diagonal: compute("rcd_diagonal"),
             rcd_finish: compute("rcd_finish"),
+            half_size: compute("half_size"),
         };
         let draw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("display"),
@@ -274,7 +347,7 @@ impl Gpu {
         if w > max || h > max {
             return Err(format!("this graphics card can't handle {w}x{h} frames"));
         }
-        let texture = |label, format| {
+        let sized = |label, format, w, h| {
             self.device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -288,6 +361,7 @@ impl Gpu {
                 })
                 .create_view(&Default::default())
         };
+        let texture = |label, format| sized(label, format, w, h);
         let count = w as u64 * h as u64;
         let storage = |label, size: u64| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -297,6 +371,14 @@ impl Gpu {
                 mapped_at_creation: false,
             })
         };
+        let shared = self.device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS).then(Shared::default);
+        let recorded = if shared.is_some() {
+            let b = Shared::buffer(&self.device, count * 2 + 8);
+            b.unmap();
+            b
+        } else {
+            storage("recorded", count * 2 + 8)
+        };
         self.images = Some(Images {
             size: (w, h),
             raw: [texture("raw a", Tf::R32Float), texture("raw b", Tf::R32Float)],
@@ -304,8 +386,11 @@ impl Gpu {
             directions: texture("directions", Tf::Rgba16Float),
             half_rgb: texture("half rgb", Tf::Rgba16Float),
             rgb: texture("rgb", Tf::Rgba16Float),
+            small: sized("small", Tf::Rgba16Float, (w / 2).max(1), (h / 2).max(1)),
+            use_small: false,
             // One spare word: unpacking reads a 16-bit word ahead.
-            recorded: storage("recorded", count * 2 + 8),
+            recorded,
+            shared,
             dark: None,
             mask: storage("mask", count.div_ceil(32) * 4),
             mask_count: 0,
@@ -328,21 +413,48 @@ impl Gpu {
         }
     }
 
-    pub fn upload(&self, frame: &Frame) {
-        let Some(im) = &self.images else { return };
+    pub fn upload(&mut self, frame: &Frame) {
+        let Some(im) = &mut self.images else { return };
         let b = frame.bytes();
         let whole = (b.len() & !3).min(im.recorded.size() as usize);
-        self.queue.write_buffer(&im.recorded, 0, &b[..whole]);
-        if whole < b.len() {
-            let mut tail = [0u8; 4];
-            tail[..b.len() - whole].copy_from_slice(&b[whole..]);
-            self.queue.write_buffer(&im.recorded, whole as u64, &tail);
+        let mut tail = [0u8; 4];
+        let rest = b.len().saturating_sub(whole).min(4);
+        tail[..rest].copy_from_slice(&b[whole..whole + rest]);
+        let has_tail = rest > 0 && whole < im.recorded.size() as usize;
+        let Some(shared) = &mut im.shared else {
+            self.queue.write_buffer(&im.recorded, 0, &b[..whole]);
+            if has_tail {
+                self.queue.write_buffer(&im.recorded, whole as u64, &tail);
+            }
+            return;
+        };
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let next = shared.take(&self.device, im.recorded.size());
+        if let Ok(mut to) = next.get_mapped_range_mut(..) {
+            to.slice(..whole).copy_from_slice(&b[..whole]);
+            if has_tail {
+                to.slice(whole..whole + 4).copy_from_slice(&tail);
+            }
         }
+        next.unmap();
+        shared.give_back(std::mem::replace(&mut im.recorded, next));
     }
 
-    /// Develops the frame passed to the last [`Gpu::upload`].
-    pub fn develop(&mut self, clip: &Clip, frame: &Frame, fixes: &Fixes) {
+    /// Whether [`Gpu::develop`] can work at half size. Some fixes need every
+    /// pixel.
+    pub fn can_halve(clip: &Clip, frame: &Frame, fixes: &Fixes) -> bool {
+        let every_pixel = fixes.enabled && (fixes.pattern_noise || fixes.chroma_smooth > 0);
+        !every_pixel && (clip.analysis.dual_iso.is_none() || frame.single_iso)
+    }
+
+    /// Develops the frame passed to the last [`Gpu::upload`]. At half size it
+    /// takes a fraction of the work, see [`Gpu::can_halve`].
+    pub fn develop(&mut self, clip: &Clip, frame: &Frame, fixes: &Fixes, half: bool) {
         let Some(im) = &mut self.images else { return };
+        if im.use_small != half {
+            im.use_small = half;
+            self.draw_group = None;
+        }
         let (w, h) = im.size;
         let on = fixes.enabled;
 
@@ -372,7 +484,8 @@ impl Gpu {
             flags: if on && fixes.dark_frame && im.dark.is_some() { DARK_FRAME } else { 0 }
                 | if stripes { STRIPES } else { 0 }
                 // Also set when the merge is off, because pixel repair depends on it.
-                | if recorded_dual.is_some() { DUAL_ISO } else { 0 },
+                | if recorded_dual.is_some() { DUAL_ISO } else { 0 }
+                | if im.mask_count > 0 { REPAIR } else { 0 },
             scale: k,
             black: clip.mlv.black as f32,
             white: (clip.mlv.white - clip.mlv.black) as f32 * k,
@@ -407,6 +520,18 @@ impl Gpu {
             let mut cur = 0;
 
             let dark = im.dark.as_ref().unwrap_or(&im.mask);
+            if half {
+                let used = [
+                    (1, im.recorded.as_entire_binding()),
+                    (2, dark.as_entire_binding()),
+                    (3, im.mask.as_entire_binding()),
+                    (11, tex(&im.small)),
+                ];
+                run(&p.half_size, (w.div_ceil(16), h.div_ceil(16)), &used);
+                drop(pass);
+                self.queue.submit([enc.finish()]);
+                return;
+            }
             run(
                 &p.unpack,
                 tiles,
@@ -451,7 +576,8 @@ impl Gpu {
         let Some(im) = &self.images else { return };
         let t = color::transform(clip.camera, look.kelvin as f64, look.tint as f64);
         let (g, m) = (t.gains, t.matrix);
-        let size = [im.size.0 as f32, im.size.1 as f32];
+        let scale = if im.use_small { 0.5 } else { 1.0 };
+        let size = [im.size.0 as f32 * scale, im.size.1 as f32 * scale];
         let view = ViewParams {
             uv_origin: vp.uv_origin,
             uv_size: vp.uv_size,
@@ -472,6 +598,8 @@ impl Gpu {
             rebuild: look.rebuild_highlights as u32,
             lut_size: if look.use_lut { self.lut_size as f32 } else { 0.0 },
             to_linear: self.target_is_srgb as u32,
+            quick: im.use_small as u32,
+            padding: [0; 3],
         };
         self.queue.write_buffer(&self.view_params, 0, bytemuck::bytes_of(&view));
         if self.draw_group.is_none() {
@@ -481,7 +609,7 @@ impl Gpu {
                 layout: &self.draw.get_bind_group_layout(0),
                 entries: &[
                     entry(0, self.view_params.as_entire_binding()),
-                    entry(1, wgpu::BindingResource::TextureView(&im.rgb)),
+                    entry(1, wgpu::BindingResource::TextureView(if im.use_small { &im.small } else { &im.rgb })),
                     entry(2, wgpu::BindingResource::Sampler(&self.sampler)),
                     entry(3, wgpu::BindingResource::TextureView(&self.lut)),
                 ],

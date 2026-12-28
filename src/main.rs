@@ -14,7 +14,8 @@ usage: mlv-player [FILE.MLV]            open the player
        mlv-player --snapshot OUT.png FILE [--frame N]
        mlv-player --bench FILE          measure decoding and GPU speed
        mlv-player --thumbnail OUT.png FILE
-       mlv-player --uninstall [--quiet] Windows: remove the installed player
+       mlv-player --install             Linux: install the downloaded player
+       mlv-player --uninstall [--quiet] Windows, Linux: remove the installed player
 
 options for the commands above:
   --no-fixes            leave sensor defects in
@@ -52,7 +53,7 @@ fn parse() -> Result<Args, String> {
             v.to_str().and_then(|s| s.parse().ok()).ok_or(format!("bad number {v:?}"))
         }
         match name.as_str() {
-            "--info" | "--bench" | "--uninstall" | "--remove-details" | "--help" | "-h" | "--version" => a.command = Some(name),
+            "--info" | "--bench" | "--install" | "--uninstall" | "--remove-details" | "--help" | "-h" | "--version" => a.command = Some(name),
             "--snapshot" | "--thumbnail" => {
                 a.out = Some(value()?.into());
                 a.command = Some(name);
@@ -91,7 +92,7 @@ fn main() {
     #[cfg(windows)]
     attach_console();
     let r = parse().and_then(|a| match a.command.as_deref() {
-        None => app::run(a.file),
+        None => app::run(a.file).inspect_err(|e| show_error(e)),
         Some("--help" | "-h") => {
             println!("{HELP}");
             Ok(())
@@ -100,6 +101,10 @@ fn main() {
             println!("mlv-player {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        #[cfg(target_os = "linux")]
+        Some("--install") => mlvplay::linux::install(),
+        #[cfg(not(target_os = "linux"))]
+        Some("--install") => Err("this option is for Linux".into()),
         Some("--uninstall") => uninstall(a.quiet),
         // Part of uninstalling, started as administrator.
         #[cfg(windows)]
@@ -117,6 +122,13 @@ fn main() {
     if let Err(e) = r {
         eprintln!("{e}");
         std::process::exit(1);
+    }
+}
+
+/// Started from a menu, nobody sees what is printed.
+fn show_error(e: &str) {
+    if cfg!(target_os = "linux") {
+        rfd::MessageDialog::new().set_title("MLV Player").set_description(e).set_level(rfd::MessageLevel::Error).show();
     }
 }
 
@@ -174,7 +186,7 @@ impl Offline {
     fn render(&mut self, index: usize) -> Result<Vec<u8>, String> {
         let f = self.clip.decode(index)?;
         self.gpu.upload(&f);
-        self.gpu.develop(&self.clip, &f, &self.fixes);
+        self.gpu.develop(&self.clip, &f, &self.fixes, false);
         self.gpu.render_image(&self.clip, &self.look, self.size.0, self.size.1)
     }
 }
@@ -196,17 +208,24 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     let frames: Vec<_> = (0..count).map(|i| o.clip.decode(i)).collect::<Result<_, _>>()?;
     let one = t.elapsed().as_secs_f64() / count as f64;
     println!("decode: {:.1} ms per frame on one core", one * 1e3);
-    // Warm up, then time complete frames.
-    let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
-        o.gpu.upload(f);
-        o.gpu.develop(&o.clip, f, &o.fixes);
-        o.gpu.wait()
+    let mut time = |what: &str, fixes: &Fixes, half: bool| -> Result<(), String> {
+        let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
+            o.gpu.upload(f);
+            o.gpu.develop(&o.clip, f, fixes, half && Gpu::can_halve(&o.clip, f, fixes));
+            o.gpu.wait()
+        };
+        // Warm up, then time complete frames.
+        run(&frames[0])?;
+        let t = Instant::now();
+        frames.iter().try_for_each(&mut run)?;
+        let gpu = t.elapsed().as_secs_f64() / count as f64;
+        println!("upload and develop, {what}: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
+        Ok(())
     };
-    run(&frames[0])?;
-    let t = Instant::now();
-    frames.iter().try_for_each(&mut run)?;
-    let gpu = t.elapsed().as_secs_f64() / count as f64;
-    println!("upload and develop: {:.1} ms per frame ({:.0} fps)", gpu * 1e3, 1.0 / gpu);
+    for (name, demosaic) in [("fast", Demosaic::Bilinear), ("good", Demosaic::Malvar), ("best", Demosaic::Rcd)] {
+        time(name, &Fixes { demosaic, ..a.fixes }, false)?;
+    }
+    time("half size", &a.fixes, true)?;
     Ok(())
 }
 
@@ -246,7 +265,12 @@ fn uninstall(quiet: bool) -> Result<(), String> {
     r
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn uninstall(quiet: bool) -> Result<(), String> {
+    if quiet { mlvplay::linux::uninstall() } else { app::ask_uninstall() }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn uninstall(_: bool) -> Result<(), String> {
-    Err("this option is for Windows".into())
+    Err("this option is for Windows and Linux".into())
 }

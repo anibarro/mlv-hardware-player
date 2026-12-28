@@ -22,6 +22,7 @@ struct Params {
 const DARK_FRAME = 1u;
 const STRIPES = 2u;
 const DUAL_ISO = 4u;
+const REPAIR = 8u;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> bits_in: array<u32>;
@@ -501,4 +502,66 @@ fn rcd_finish(@builtin(global_invocation_id) id: vec3u) {
     let g = g_at(q);
     let rb = max(g + mix(v, h, dir_vh(q)), vec2f(0.0));
     finish(q, vec3f(rb.x, g, rb.y));
+}
+
+// ---------------------------------------------------------------- half size
+
+// For slow graphics cards while a clip plays: straight from the recorded bits
+// to one pixel for each cell of four, without neighbours or anything stored in
+// between.
+
+fn dead(q: vec2i) -> bool {
+    let i = u32(q.y * p.size.x + q.x);
+    return ((mask[i >> 5u] >> (i & 31u)) & 1u) != 0u;
+}
+
+// From the pair of neighbours in the same colour that agree best.
+fn patched(q: vec2i) -> f32 {
+    var best = 1e9;
+    var v = 0.0;
+    for (var i = 0; i < 2; i++) {
+        let d = select(vec2i(0, 2), vec2i(2, 0), i == 0);
+        let a = mirror(q - d);
+        let b = mirror(q + d);
+        let da = dead(a);
+        let db = dead(b);
+        if da && db { continue; }
+        var x = level(a.x, a.y);
+        var y = level(b.x, b.y);
+        if da { x = y; }
+        if db { y = x; }
+        // One neighbour alone says nothing about agreement.
+        let apart = select(abs(x - y), 1e8, da || db);
+        if apart < best { best = apart; v = 0.5 * (x + y); }
+    }
+    return select(v, level(q.x, q.y), best == 1e9);
+}
+
+@compute @workgroup_size(8, 8)
+fn half_size(@builtin(global_invocation_id) id: vec3u) {
+    let q = 2 * vec2i(id.xy);
+    if !inside(q + 1) { return; }
+    var v: vec4f;
+    if p.bits == 16u && (p.size.x & 1) == 0 && (p.flags & DARK_FRAME) == 0u {
+        // Two samples in each word.
+        let i = u32(q.y * p.size.x + q.x) >> 1u;
+        let a = bits_in[i];
+        let b = bits_in[i + (u32(p.size.x) >> 1u)];
+        v = (vec4f(vec4u(a & 0xffffu, a >> 16u, b & 0xffffu, b >> 16u)) - p.black) * p.scale;
+    } else {
+        v = vec4f(level(q.x, q.y), level(q.x + 1, q.y), level(q.x, q.y + 1), level(q.x + 1, q.y + 1));
+    }
+    if (p.flags & REPAIR) != 0u {
+        for (var k = 0; k < 4; k++) {
+            let c = q + vec2i(k & 1, k >> 1u);
+            if dead(c) { v[k] = patched(c); }
+        }
+    }
+    if (p.flags & STRIPES) != 0u {
+        let c = q.x & 7;
+        let g = vec2f(p.stripes[c >> 2u][c & 3], p.stripes[(c + 1) >> 2u][(c + 1) & 3]);
+        v = select(v, min(v * g.xyxy, vec4f(p.white)), v > vec4f(64.0) & v < vec4f(p.white));
+    }
+    let o = vec3f(v.x, 0.5 * (v.y + v.z), v.w) / p.white;
+    textureStore(rgb_out, vec2i(id.xy), vec4f(clamp(o, vec3f(-LIFT), vec3f(TOP)), 1.0));
 }

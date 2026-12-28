@@ -16,6 +16,40 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn run(file: Option<PathBuf>) -> Result<(), String> {
+    open_window(file, StartScreen::new())
+}
+
+/// Opens the window with the question whether to remove the player.
+#[cfg(target_os = "linux")]
+pub fn ask_uninstall() -> Result<(), String> {
+    open_window(None, StartScreen::Uninstall)
+}
+
+/// What the window shows while no clip is open.
+enum StartScreen {
+    /// Whether the player can be put into the applications menu.
+    #[cfg(target_os = "linux")]
+    Open(Option<crate::linux::Offer>),
+    #[cfg(not(target_os = "linux"))]
+    Open,
+    #[cfg(target_os = "linux")]
+    Installed,
+    #[cfg(target_os = "linux")]
+    Uninstall,
+    #[cfg(target_os = "linux")]
+    Uninstalled,
+}
+
+impl StartScreen {
+    fn new() -> StartScreen {
+        #[cfg(target_os = "linux")]
+        return StartScreen::Open(crate::linux::offer());
+        #[cfg(not(target_os = "linux"))]
+        StartScreen::Open
+    }
+}
+
+fn open_window(file: Option<PathBuf>, screen: StartScreen) -> Result<(), String> {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = gpu::backends();
     setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
@@ -28,7 +62,8 @@ pub fn run(file: Option<PathBuf>) -> Result<(), String> {
     }));
     setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
         label: Some("player"),
-        required_limits: gpu::limits(adapter),
+        required_limits: gpu::limits(&adapter.limits()),
+        required_features: gpu::features(adapter),
         ..Default::default()
     });
     let options = eframe::NativeOptions {
@@ -41,7 +76,7 @@ pub fn run(file: Option<PathBuf>) -> Result<(), String> {
         wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() },
         ..Default::default()
     };
-    start(options, Box::new(|cc| Ok(Box::new(App::new(cc, file)?)))).map_err(|e| format!("Couldn't start the player: {e}"))
+    start(options, Box::new(|cc| Ok(Box::new(App::new(cc, file, screen)?)))).map_err(|e| format!("Couldn't start the player: {e}"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -56,6 +91,12 @@ fn start(options: eframe::NativeOptions, app: eframe::AppCreator) -> eframe::Res
     crate::mac::start_addons();
     let mut app = eframe::create_native("mlv-player", options, app, &events);
     Ok(events.run_app(&mut app)?)
+}
+
+fn title_and_hint(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.label(RichText::new(title).font(ui::semibold(20.0)));
+    ui.label(RichText::new(hint).size(14.0).color(ui::DIM));
+    ui.add_space(16.0);
 }
 
 fn window_icon() -> egui::IconData {
@@ -179,6 +220,8 @@ struct Loaded {
     clock: Clock,
     /// On the GPU now, and the fixes it was developed with.
     shown: Option<(Arc<Frame>, Fixes)>,
+    /// It was developed at half size, to keep up.
+    half: bool,
     error: Option<String>,
     /// Frames that could not be shown in time.
     late: u64,
@@ -202,6 +245,12 @@ struct App {
     loaded: Option<Loaded>,
     audio: Option<Audio>,
     fixes: Fixes,
+    /// Lighter on a slow graphics card.
+    first_fixes: Fixes,
+    /// The graphics card needs lighter defaults.
+    slow: bool,
+    /// Develop at half size while playing, to keep up on a slow computer.
+    half_size: bool,
     look: Look,
     lut: Option<Arc<Lut>>,
     looping: bool,
@@ -217,6 +266,7 @@ struct App {
     /// Where the controls were drawn last.
     bar: Rect,
     logo: egui::TextureHandle,
+    start_screen: StartScreen,
 }
 
 const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
@@ -228,9 +278,15 @@ const BAR_PADDING: Vec2 = vec2(14.0, 8.0);
 const FADE_AFTER: Duration = Duration::from_millis(2500);
 
 impl App {
-    fn new(cc: &eframe::CreationContext, file: Option<PathBuf>) -> Result<App, String> {
+    fn new(cc: &eframe::CreationContext, file: Option<PathBuf>, start_screen: StartScreen) -> Result<App, String> {
         let rs = cc.wgpu_render_state.as_ref().ok_or("no graphics device")?;
         let info = rs.adapter.get_info();
+        let mut fixes = Fixes::default();
+        let slow = gpu::is_slow(&info);
+        if slow {
+            fixes.enabled = false;
+            fixes.demosaic = Demosaic::Bilinear;
+        }
         ui::apply(&cc.egui_ctx);
         let logo = icon_data();
         let logo = egui::ColorImage::from_rgba_unmultiplied([logo.width as usize, logo.height as usize], &logo.rgba);
@@ -248,8 +304,11 @@ impl App {
             loading: None,
             loaded: None,
             audio,
-            fixes: Fixes::default(),
-            look: Look::default(),
+            fixes,
+            first_fixes: fixes,
+            slow,
+            half_size: slow,
+            look: Look { rebuild_highlights: !slow, ..Look::default() },
             lut: None,
             looping: true,
             volume: 1.0,
@@ -262,11 +321,19 @@ impl App {
             last_input: Instant::now(),
             bar: Rect::NOTHING,
             logo: cc.egui_ctx.load_texture("logo", logo, smooth),
+            start_screen,
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, f);
         }
         Ok(app)
+    }
+
+    /// Where the look of this clip starts, and what "Reset all" goes back to.
+    fn first_look(&self, clip: Option<&Clip>) -> Look {
+        let mut look = clip.map_or(Look::default(), |c| c.default_look());
+        look.rebuild_highlights &= !self.slow;
+        look
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -354,7 +421,7 @@ impl App {
             }
             v.clip = Some(clip.clone());
         }
-        self.look = Look { use_lut: self.look.use_lut, curve: self.look.curve, ..clip.default_look() };
+        self.look = Look { use_lut: self.look.use_lut, curve: self.look.curve, ..self.first_look(Some(&clip)) };
         self.zoom = 0.0;
         let name = clip.mlv.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - MLV Player")));
@@ -381,7 +448,7 @@ impl App {
         let mut clock = Clock::new(clip.mlv.fps);
         clock.seek(at);
         clock.set_playing(playing);
-        self.loaded = Some(Loaded { clip, decoder, clock, shown: None, error: None, late: 0 });
+        self.loaded = Some(Loaded { clip, decoder, clock, shown: None, half: false, error: None, late: 0 });
     }
 
     fn load_lut(&mut self, p: &Path) {
@@ -428,7 +495,7 @@ impl App {
         let r = g.set_clip(&l.clip).and_then(|_| {
             g.set_lut(self.lut.as_deref());
             g.upload(frame);
-            g.develop(&l.clip, frame, &self.fixes);
+            g.develop(&l.clip, frame, &self.fixes, false);
             save_png(path, &g.render_image(&l.clip, &self.look, w, h)?, w, h)
         });
         match r {
@@ -597,17 +664,20 @@ impl App {
         }
         l.decoder.request(want, playing, self.looping);
 
-        let stale = l.shown.as_ref().is_some_and(|(_, f)| *f != self.fixes);
+        // A paused or enlarged picture gets the full size.
+        let half = self.half_size && playing && self.zoom < 1.0;
+        let stale = l.shown.as_ref().is_some_and(|(_, f)| *f != self.fixes) || (l.half && !half);
         if fresh.is_some() || stale {
             let frame = fresh.clone().unwrap_or_else(|| l.shown.as_ref().unwrap().0.clone());
             if let (true, Some(s)) = (playing && fresh.is_some(), shown) {
                 l.late += frame.index.saturating_sub(s + 1).min(100) as u64;
             }
             let mut v = self.view.lock().unwrap();
-            if fresh.is_some() {
+            if fresh.is_some() || l.half {
                 v.gpu.upload(&frame);
             }
-            v.gpu.develop(&l.clip, &frame, &self.fixes);
+            l.half = half && Gpu::can_halve(&l.clip, &frame, &self.fixes);
+            v.gpu.develop(&l.clip, &frame, &self.fixes, l.half);
             l.shown = Some((frame, self.fixes));
         }
         if let Some(a) = &self.audio {
@@ -836,12 +906,13 @@ impl App {
     fn adjust_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let clip = self.loaded.as_ref().map(|l| l.clip.clone());
-        egui::Panel::bottom("adjust buttons").frame(egui::Frame::NONE.inner_margin(16)).show(ui, |ui| {
+        egui::Panel::bottom("adjust buttons").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
             ui.columns(2, |c| {
                 let size = vec2(c[0].available_width(), 34.0);
                 if c[0].add_sized(size, egui::Button::new("Reset all")).clicked() {
-                    self.fixes = Fixes::default();
-                    self.look = clip.as_ref().map_or(Look::default(), |c| c.default_look());
+                    self.fixes = self.first_fixes;
+                    self.half_size = self.slow;
+                    self.look = self.first_look(clip.as_deref());
                 }
                 let save = c[1].add_enabled_ui(clip.is_some(), |ui| ui.add_sized(size, egui::Button::new("Save picture…"))).inner;
                 if save.on_hover_text("Current frame as PNG (S)").clicked() {
@@ -849,14 +920,14 @@ impl App {
                 }
             });
         });
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 14, bottom: 8 });
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 4 });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 frame.show(ui, |ui| {
                     self.adjust_picture(ui, clip.as_deref());
-                    ui.add_space(8.0);
+                    ui.add_space(3.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(3.0);
                     self.adjust_fixes(ui, clip.as_deref());
                 });
             });
@@ -865,7 +936,7 @@ impl App {
 
     fn adjust_picture(&mut self, ui: &mut egui::Ui, clip: Option<&Clip>) {
         let ctx = ui.ctx().clone();
-        let start = clip.map_or(Look::default(), |c| c.default_look());
+        let start = self.first_look(clip);
         let l = &mut self.look;
         let plain = |name, range, reset| ui::Value { name, range, reset, step: 0.01, suffix: "", colors: None };
         ui.heading("Picture");
@@ -967,6 +1038,8 @@ impl App {
             ui::label(ui, "Demosaic");
             ui::choice(ui, &mut f.demosaic, &[(Demosaic::Bilinear, "Fast"), (Demosaic::Malvar, "Good"), (Demosaic::Rcd, "Best")]);
         });
+        ui::switch_row(ui, &mut self.half_size, "Play at half size", "", |_| {})
+            .on_hover_text("Smoother on a slow computer. Full quality as soon as you pause.");
         if load_dark {
             self.pick(&ctx, Pick::Dark);
         }
@@ -979,13 +1052,76 @@ impl App {
         ui.scope_builder(UiBuilder::new().max_rect(middle).layout(Layout::top_down(Align::Center)), |ui| {
             ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(104.0)));
             ui.add_space(14.0);
-            ui.label(RichText::new("Drop an MLV clip here").font(ui::semibold(20.0)));
-            ui.label(RichText::new("or press O to open one").size(14.0).color(ui::DIM));
-            ui.add_space(16.0);
+            #[cfg(target_os = "linux")]
+            if self.uninstall_screen(ui) {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            let can_drop = crate::linux::can_drop();
+            #[cfg(not(target_os = "linux"))]
+            let can_drop = true;
+            let (title, hint) =
+                if can_drop { ("Drop an MLV clip here", "or press O to open one") } else { ("Open an MLV clip", "or press O") };
+            title_and_hint(ui, title, hint);
             if ui::main_button(ui, "Open clip").clicked() {
                 self.pick(ui.ctx(), Pick::Clip);
             }
+            #[cfg(target_os = "linux")]
+            self.offer_install(ui);
         });
+    }
+
+    /// Below the button of the start screen.
+    #[cfg(target_os = "linux")]
+    fn offer_install(&mut self, ui: &mut egui::Ui) {
+        use crate::linux::{self, Offer};
+        ui.add_space(14.0);
+        let text = match self.start_screen {
+            StartScreen::Open(Some(Offer::Install)) => "Install on this computer",
+            StartScreen::Open(Some(Offer::Update)) => "Update the installed player",
+            StartScreen::Installed => {
+                let done = "Installed. MLV Player is in your applications menu and opens MLV clips. You can delete the downloaded file.";
+                ui.label(RichText::new(done).color(ui::DIM));
+                return;
+            }
+            _ => return,
+        };
+        let button = ui.add(egui::Button::new(text).corner_radius(10).min_size(vec2(132.0, 34.0)));
+        if button.on_hover_text("Adds it to your applications menu and to MLV clips. No administrator needed.").clicked() {
+            match linux::install() {
+                Ok(()) => self.start_screen = StartScreen::Installed,
+                Err(e) => self.say(format!("Couldn't install the player: {e}")),
+            }
+        }
+    }
+
+    /// Shows the question or the answer when the player is to be removed.
+    #[cfg(target_os = "linux")]
+    fn uninstall_screen(&mut self, ui: &mut egui::Ui) -> bool {
+        let close = |ui: &egui::Ui| ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        match self.start_screen {
+            StartScreen::Uninstall => {
+                title_and_hint(ui, "Remove MLV Player from this computer?", "Your clips stay where they are.");
+                if ui::main_button(ui, "Remove").clicked() {
+                    match crate::linux::uninstall() {
+                        Ok(()) => self.start_screen = StartScreen::Uninstalled,
+                        Err(e) => self.say(format!("That didn't work: {e}")),
+                    }
+                }
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new("Cancel").corner_radius(10).min_size(vec2(132.0, 34.0))).clicked() {
+                    close(ui);
+                }
+            }
+            StartScreen::Uninstalled => {
+                title_and_hint(ui, "MLV Player was removed", "Your clips are still where they were.");
+                if ui::main_button(ui, "Close").clicked() {
+                    close(ui);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn details_card(&self, ui: &mut egui::Ui, area: Rect) {
@@ -993,7 +1129,10 @@ impl App {
         let mut rows = facts(&l.clip);
         let shown = l.shown.as_ref().map_or(0, |(f, _)| f.index + 1);
         rows.push(("Graphics", self.adapter.clone()));
-        rows.push(("Playback", format!("frame {shown}, {} ready, {} skipped", l.decoder.buffered(), l.late)));
+        rows.push(("Playback", {
+            let size = if l.half { ", half size" } else { "" };
+            format!("frame {shown}, {} ready, {} skipped{size}", l.decoder.buffered(), l.late)
+        }));
         let name = l.clip.mlv.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         egui::Area::new(egui::Id::unique("details")).fixed_pos(area.min + vec2(16.0, 16.0)).show(ui.ctx(), |ui| {
             ui::floating().inner_margin(16).show(ui, |ui| {

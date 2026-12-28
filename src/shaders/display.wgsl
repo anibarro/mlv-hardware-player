@@ -17,6 +17,7 @@ struct View {
     rebuild: u32,
     lut_size: f32,      // 0 = no LUT
     to_linear: u32,     // the target converts to sRGB itself
+    quick: u32,         // simplest scaling, for slow graphics cards
 }
 
 @group(0) @binding(0) var<uniform> v: View;
@@ -69,6 +70,7 @@ fn bicubic(uv: vec2f) -> vec3f {
 }
 
 fn resample(uv: vec2f) -> vec3f {
+    if v.quick != 0u && all(v.ratio < vec2f(1.6)) { return tap(uv); }
     if all(v.ratio < vec2f(1.01)) { return bicubic(uv); }
     // Box filter over the screen pixel, so fine detail doesn't shimmer.
     let n = vec2i(clamp(ceil(v.ratio / 1.5), vec2f(1.0), vec2f(8.0)));
