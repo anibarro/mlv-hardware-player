@@ -104,8 +104,8 @@ too, but this hasn't been tried, and GNOME's and KDE's probably don't.
 
 **Raspberry Pi 5.** It needs the 64 bit version of Raspberry Pi OS. Its graphics chip is much weaker than a computer's, so the
 player starts there with **Play at half size** on, Sensor fixes and Rebuild clipped
-highlights off, and Demosaic on Fast. If you see regular dots, or stripes in a dual
-ISO clip, turn Sensor fixes on. Clips wider or higher than 4096 pixels don't open.
+highlights off, and Demosaic on Fast. If you see regular dots, turn Sensor fixes on. They
+also merge dual ISO clips, which has less noise and more detail. Clips wider or higher than 4096 pixels don't open.
 
 **Removing it.** Right-click MLV Player in the applications menu and choose
 **Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.
@@ -170,7 +170,7 @@ frame as PNG.
 | Focus pixels | dots from the autofocus pixels of the EOS M, M2, 100D, 650D and 700D | on |
 | Bad pixels | hot and dead pixels, found automatically | on |
 | Vertical stripes | columns of different brightness | when the clip needs it |
-| Dual ISO | merges the two exposures of a dual ISO clip | when the clip needs it |
+| Dual ISO | merges the two exposures of a dual ISO clip; without it you see the base ISO only | when the clip needs it |
 | Dark frame | subtracts a clip shot with the lens cap on | on if the clip contains one |
 | Pattern noise | row and column noise in deep shadows | off |
 | Chroma smooth | coloured specks: 2x2, 3x3 or 5x5 | off |

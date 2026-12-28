@@ -37,6 +37,7 @@ const STRIPES: u32 = 2;
 const DUAL_ISO: u32 = 4;
 const REPAIR: u32 = 8;
 const MERGE: u32 = 16;
+const BASE: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -87,6 +88,7 @@ struct Pipelines {
     rcd_diagonal: wgpu::ComputePipeline,
     rcd_finish: wgpu::ComputePipeline,
     half_size: wgpu::ComputePipeline,
+    dual_base: wgpu::ComputePipeline,
 }
 
 /// Everything sized for one clip.
@@ -281,6 +283,7 @@ impl Gpu {
             rcd_diagonal: compute("rcd_diagonal"),
             rcd_finish: compute("rcd_finish"),
             half_size: compute("half_size"),
+            dual_base: compute("dual_base"),
         };
         let draw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("display"),
@@ -487,7 +490,7 @@ impl Gpu {
                 // Also set when the merge is off, because pixel repair depends on it.
                 | if recorded_dual.is_some() { DUAL_ISO } else { 0 }
                 | if im.mask_count > 0 { REPAIR } else { 0 }
-                | if dual.is_some() { MERGE } else { 0 },
+                | if dual.is_some() { MERGE } else if recorded_dual.is_some() { BASE } else { 0 },
             scale: k,
             black: clip.mlv.black as f32,
             white: (clip.mlv.white - clip.mlv.black) as f32 * k,
@@ -551,8 +554,9 @@ impl Gpu {
                 run(&p.noise_apply, tiles, &[(5, off), (6, tex(&im.raw[cur])), (7, tex(&im.raw[1 - cur]))]);
                 cur = 1 - cur;
             }
-            if dual.is_some() {
-                run(&p.dual_iso, tiles, &[(6, tex(&im.raw[cur])), (7, tex(&im.raw[1 - cur]))]);
+            if recorded_dual.is_some() {
+                let pipe = if dual.is_some() { &p.dual_iso } else { &p.dual_base };
+                run(pipe, tiles, &[(6, tex(&im.raw[cur])), (7, tex(&im.raw[1 - cur]))]);
                 cur = 1 - cur;
             }
             if on && fixes.chroma_smooth > 0 {

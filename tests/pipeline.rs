@@ -193,7 +193,8 @@ fn dual_iso_is_merged() {
     let off = psnr(&render(&clip, &Fixes { dual_iso: Auto::Off, ..Fixes::default() }, &linear(&clip), 1), &want);
     let on = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
     println!("dual ISO: {off:.1} -> {on:.1} dB");
-    assert!(on > 41.5 && on > off + 10.0, "{off:.1} -> {on:.1} dB");
+    // Without the merge, the base ISO alone has less detail and more noise.
+    assert!(on > 41.5 && off > 38.0 && on > off + 1.0, "{off:.1} -> {on:.1} dB");
     assert!(dir.clip(&Spec { noise: 6.0, ..plain() }).analysis.dual_iso.is_none());
 }
 
@@ -431,9 +432,39 @@ fn half_size_merges_dual_iso() {
         let on = psnr(&shrink(&clip, &fixes, true), &full);
         let off = psnr(&shrink(&clip, &apart, true), &full);
         println!("dark row {dark_row}: merged {on:.1} dB, not merged {off:.1} dB");
-        assert!(on > 32.0 && on > off + 10.0, "dark row {dark_row}: merged {on:.1} dB, not merged {off:.1} dB");
-        // Without the merge, half size still looks like full size.
-        let same = psnr(&shrink(&clip, &apart, true), &shrink(&clip, &apart, false));
-        println!("not merged, half against full: {same:.1} dB");
+        assert!(on > 38.0 && off > 32.0 && on > off, "dark row {dark_row}: merged {on:.1} dB, not merged {off:.1} dB");
+    }
+}
+
+/// Without the merge, the rows of both exposures must not show as lines or
+/// bands, whatever the size of the window.
+#[test]
+fn unmerged_dual_iso_looks_the_same_at_any_size() {
+    let dir = Temp::new("base");
+    for dark_row in [0, 1] {
+        let s = Spec { dual_iso: 8.0, dark_row, camera: 0x8000_0285, ..plain() };
+        let clip = dir.clip(&s);
+        let (w, h) = (clip.mlv.width, clip.mlv.height);
+        let (_, device, queue) = headless().unwrap();
+        let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+        gpu.set_clip(&clip).unwrap();
+        let f = clip.decode(1).unwrap();
+        for (demosaic, half) in [(Demosaic::Bilinear, true), (Demosaic::Bilinear, false), (Demosaic::Malvar, false), (Demosaic::Rcd, false)] {
+            gpu.upload(&f);
+            gpu.develop(&clip, &f, &Fixes { enabled: false, demosaic, ..Fixes::default() }, half);
+            let mut worst = 0;
+            for percent in [35, 47, 53, 61, 74, 88, 97, 100, 112, 137] {
+                let (w, h) = (w * percent / 100, h * percent / 100);
+                let img = gpu.render_image(&clip, &linear(&clip), w, h).unwrap();
+                // Down the plain sky, where brightness only changes slowly.
+                let x = w / 40;
+                for c in 0..3 {
+                    let column: Vec<i32> = (0..h / 3).map(|y| img[((y * w + x) * 4 + c) as usize] as i32).collect();
+                    worst = column.windows(2).map(|v| (v[0] - v[1]).abs()).max().unwrap().max(worst);
+                }
+            }
+            println!("dark row {dark_row}, {demosaic:?}, half {half}: steps up to {worst}");
+            assert!(worst <= 2, "dark row {dark_row}, {demosaic:?}, half {half}: steps up to {worst}");
+        }
     }
 }
