@@ -180,8 +180,9 @@ colour is made from the raw data: Fast (bilinear), Good (Malvar) or Best (RCD).
 
 **Play at half size** makes playback smoother on a slow computer: clips play at half
 their width and height, and turn to full quality as soon as you pause. Pattern noise,
-Chroma smooth, dual ISO clips and zooming to actual pixels need every pixel, so with
-those clips play at full size. It is off at first, except on the Raspberry Pi 5.
+Chroma smooth and zooming to actual pixels need every pixel, so with those clips play
+at full size. Dual ISO clips are merged in a simpler way while they play. It is off at
+first, except on the Raspberry Pi 5.
 
 MLVApp's 283 focus pixel maps are built in. For a video mode without one, the
 player computes the positions. If dots remain, put a `.fpm` map from Magic

@@ -211,7 +211,7 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     let mut time = |what: &str, fixes: &Fixes, half: bool| -> Result<(), String> {
         let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
             o.gpu.upload(f);
-            o.gpu.develop(&o.clip, f, fixes, half && Gpu::can_halve(&o.clip, f, fixes));
+            o.gpu.develop(&o.clip, f, fixes, half && Gpu::can_halve(&o.clip, fixes));
             o.gpu.wait()
         };
         // Warm up, then time complete frames.

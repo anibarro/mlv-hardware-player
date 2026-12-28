@@ -29,6 +29,8 @@ pub struct Spec {
     pub noise: f32,
     /// Ratio between the two exposures, 1 = off.
     pub dual_iso: f32,
+    /// First of the two rows in each four with the low ISO.
+    pub dark_row: u32,
     /// Frames at the start that were recorded before dual ISO took effect.
     pub single_iso: u32,
     /// Whether the camera only switches to `range` after the first two frames: one
@@ -68,6 +70,7 @@ impl Default for Spec {
             hot_pixels: 40,
             noise: 3.0,
             dual_iso: 1.0,
+            dark_row: 0,
             single_iso: 0,
             late_start: false,
             sun: false,
@@ -188,7 +191,7 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
             let ch = (x & 1) + (y & 1);
             let light = scene(x as f32, y as f32, w as f32, h as f32, t)[ch] * (neutral[ch] / top) as f32;
             let mut v = light * range / dual_iso.sqrt();
-            if dual_iso > 1.0 && y % 4 >= 2 {
+            if dual_iso > 1.0 && (y + 4 - s.dark_row as usize) % 4 >= 2 {
                 v *= dual_iso;
             }
             if s.stripes {
@@ -200,7 +203,7 @@ fn render(s: &Spec, n: u32, focus: &focus::Mask, hot: &[(usize, bool)]) -> Vec<u
             v += BLACK + rng.normal() * s.noise;
             v = v.clamp(0.0, white);
             if s.sun {
-                v = sunlit(s, x, y, v, range, dual_iso > 1.0 && y % 4 >= 2);
+                v = sunlit(s, x, y, v, range, dual_iso > 1.0 && (y + 4 - s.dark_row as usize) % 4 >= 2);
             }
             px.push(v as u16);
         }

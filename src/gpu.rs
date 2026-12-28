@@ -36,6 +36,7 @@ const DARK_FRAME: u32 = 1;
 const STRIPES: u32 = 2;
 const DUAL_ISO: u32 = 4;
 const REPAIR: u32 = 8;
+const MERGE: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -442,9 +443,9 @@ impl Gpu {
 
     /// Whether [`Gpu::develop`] can work at half size. Some fixes need every
     /// pixel.
-    pub fn can_halve(clip: &Clip, frame: &Frame, fixes: &Fixes) -> bool {
+    pub fn can_halve(clip: &Clip, fixes: &Fixes) -> bool {
         let every_pixel = fixes.enabled && (fixes.pattern_noise || fixes.chroma_smooth > 0);
-        !every_pixel && (clip.analysis.dual_iso.is_none() || frame.single_iso)
+        !every_pixel && clip.mlv.width % 2 == 0
     }
 
     /// Develops the frame passed to the last [`Gpu::upload`]. At half size it
@@ -485,7 +486,8 @@ impl Gpu {
                 | if stripes { STRIPES } else { 0 }
                 // Also set when the merge is off, because pixel repair depends on it.
                 | if recorded_dual.is_some() { DUAL_ISO } else { 0 }
-                | if im.mask_count > 0 { REPAIR } else { 0 },
+                | if im.mask_count > 0 { REPAIR } else { 0 }
+                | if dual.is_some() { MERGE } else { 0 },
             scale: k,
             black: clip.mlv.black as f32,
             white: (clip.mlv.white - clip.mlv.black) as f32 * k,

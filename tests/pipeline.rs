@@ -386,20 +386,21 @@ fn works_within_the_limits_of_a_raspberry_pi() {
     }
 }
 
-/// Small enough not to need any of the pixels that half size leaves out.
+/// Frame 1, small enough not to need any of the pixels that half size leaves out.
+fn shrink(clip: &Clip, fixes: &Fixes, half: bool) -> Vec<u8> {
+    let (_, device, queue) = headless().unwrap();
+    let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
+    gpu.set_clip(clip).unwrap();
+    let f = clip.decode(1).unwrap();
+    assert!(Gpu::can_halve(clip, fixes));
+    gpu.upload(&f);
+    gpu.develop(clip, &f, fixes, half);
+    gpu.render_image(clip, &linear(clip), clip.mlv.width / 4, clip.mlv.height / 4).unwrap()
+}
+
 #[test]
 fn half_size_matches_full_size() {
     let dir = Temp::new("half");
-    let shrink = |clip: &Clip, fixes: &Fixes, half: bool| {
-        let (_, device, queue) = headless().unwrap();
-        let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
-        gpu.set_clip(clip).unwrap();
-        let f = clip.decode(1).unwrap();
-        assert!(Gpu::can_halve(clip, &f, fixes));
-        gpu.upload(&f);
-        gpu.develop(clip, &f, fixes, half);
-        gpu.render_image(clip, &linear(clip), clip.mlv.width / 4, clip.mlv.height / 4).unwrap()
-    };
     for (bits, lossless) in [(14, true), (12, false), (10, false)] {
         let clean = Spec { bits, lossless, ..plain() };
         let clip = dir.clip(&clean);
@@ -414,5 +415,25 @@ fn half_size_matches_full_size() {
         let off = psnr(&shrink(&clip, &Fixes { enabled: false, ..fixes }, true), &full);
         println!("repaired {p:.1} dB, untouched {off:.1} dB");
         assert!(p > 33.0 && p > off + 1.0, "repaired {p:.1} dB, untouched {off:.1} dB");
+    }
+}
+
+#[test]
+fn half_size_merges_dual_iso() {
+    let dir = Temp::new("half-diso");
+    let fixes = Fixes::default();
+    let apart = Fixes { dual_iso: Auto::Off, ..fixes };
+    for (dark_row, sun, bits, lossless) in [(0, false, 14, true), (1, false, 14, true), (2, true, 14, true), (3, false, 12, false)] {
+        let s = Spec { dual_iso: 8.0, dark_row, sun, bits, lossless, noise: 6.0, camera: 0x8000_0285, ..plain() };
+        let clip = dir.clip(&Spec { focus_pixels: true, hot_pixels: 40, ..s });
+        assert_eq!(clip.analysis.dual_iso.expect("detected").dark_row, dark_row);
+        let full = shrink(&clip, &fixes, false);
+        let on = psnr(&shrink(&clip, &fixes, true), &full);
+        let off = psnr(&shrink(&clip, &apart, true), &full);
+        println!("dark row {dark_row}: merged {on:.1} dB, not merged {off:.1} dB");
+        assert!(on > 32.0 && on > off + 10.0, "dark row {dark_row}: merged {on:.1} dB, not merged {off:.1} dB");
+        // Without the merge, half size still looks like full size.
+        let same = psnr(&shrink(&clip, &apart, true), &shrink(&clip, &apart, false));
+        println!("not merged, half against full: {same:.1} dB");
     }
 }
