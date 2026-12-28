@@ -23,7 +23,6 @@ const DARK_FRAME = 1u;
 const STRIPES = 2u;
 const DUAL_ISO = 4u;
 const REPAIR = 8u;
-const MERGE = 16u;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> bits_in: array<u32>;
@@ -261,6 +260,19 @@ fn dual_iso(@builtin(global_invocation_id) id: vec3u) {
         let usable = 1.0 - smoothstep(0.80, 0.95, other.y / p.white);
         put(q, mix(mix(v, (other.x - p.diso_offset) / p.diso_gain, clean * usable), p.white, blown));
     }
+}
+
+// What stands in for the merge when it is off: only the rows of the low ISO,
+// with the ones between them interpolated. With both, the rows would show as
+// lines, and as coloured bands that depend on the size of the window.
+@compute @workgroup_size(8, 8)
+fn dual_base(@builtin(global_invocation_id) id: vec3u) {
+    let q = vec2i(id.xy);
+    if !inside(q) { return; }
+    if ((q.y - p.dark_row + 4) & 3) < 2 { put(q, textureLoad(src, q, 0).r); return; }
+    let up = at(q + vec2i(0, select(-2, 2, q.y < 2)));
+    let down = at(q + vec2i(0, select(2, -2, q.y + 2 >= p.size.y)));
+    put(q, 0.5 * (up + down));
 }
 
 // ------------------------------------------------------------- chroma smooth
@@ -510,6 +522,17 @@ fn rcd_finish(@builtin(global_invocation_id) id: vec3u) {
 // For slow graphics cards while a clip plays: straight from the recorded bits
 // to one pixel for each cell of four, with nothing stored in between. The width
 // is even here.
+//
+// Each kind of clip gets a program of its own through these constants. The
+// compilers for small graphics chips make large programs slow even where most of
+// their code is skipped.
+
+const MERGE = 1u;
+const BASE = 2u;
+// What to do with dual ISO, 0 for clips with one exposure.
+override DUAL = 0u;
+// Two samples in each word, and nothing to repair or to correct.
+override PLAIN = false;
 
 fn dead(q: vec2i) -> bool {
     let i = u32(q.y * p.size.x + q.x);
@@ -545,15 +568,14 @@ fn cell(q: vec2i) -> vec4f {
     let i = u32(q.y * p.size.x + q.x);
     let below = i + u32(p.size.x);
     var v: vec4f;
-    if p.bits == 16u && (p.flags & DARK_FRAME) == 0u {
-        // Two samples in each word.
+    if PLAIN || (p.bits == 16u && (p.flags & DARK_FRAME) == 0u) {
         let a = bits_in[i >> 1u];
         let b = bits_in[below >> 1u];
         v = (vec4f(vec4u(a & 0xffffu, a >> 16u, b & 0xffffu, b >> 16u)) - p.black) * p.scale;
     } else {
         v = vec4f(level(q.x, q.y), level(q.x + 1, q.y), level(q.x, q.y + 1), level(q.x + 1, q.y + 1));
     }
-    if (p.flags & REPAIR) != 0u {
+    if !PLAIN && (p.flags & REPAIR) != 0u {
         let bad = ((mask[i >> 5u] >> (i & 31u)) & 3u) | (((mask[below >> 5u] >> (below & 31u)) & 3u) << 2u);
         if bad != 0u {
             for (var k = 0; k < 4; k++) {
@@ -573,11 +595,8 @@ fn tops(v: vec4f, alike: bool) -> vec4f {
 
 // The same idea as `dual_iso`, without looking for edges: the cells above and
 // below have the other exposure everywhere.
-fn merged(q: vec2i, v: vec4f) -> vec4f {
-    let up = cell(q + vec2i(0, select(-2, 2, q.y < 2)));
-    let down = cell(q + vec2i(0, select(2, -2, q.y + 3 >= p.size.y)));
+fn merged(v: vec4f, up: vec4f, down: vec4f, rows: vec2<bool>) -> vec4f {
     let other = 0.5 * (up + down);
-    let rows = ((vec2i(q.y, q.y + 1) - p.dark_row + 4) & vec2i(3)) >= vec2i(2);
     let high = rows.xxyy;
     let alike = rows.x == rows.y;
     let top = tops(v, alike);
@@ -598,8 +617,20 @@ fn half_size(@builtin(global_invocation_id) id: vec3u) {
     let q = 2 * vec2i(id.xy);
     if !inside(q + 1) { return; }
     var v = cell(q);
-    if (p.flags & MERGE) != 0u { v = merged(q, v); }
-    if (p.flags & STRIPES) != 0u {
+    if DUAL != 0u {
+        // Which rows have the high ISO.
+        let rows = ((vec2i(q.y, q.y + 1) - p.dark_row + 4) & vec2i(3)) >= vec2i(2);
+        if DUAL == MERGE || any(rows) {
+            let up = cell(q + vec2i(0, select(-2, 2, q.y < 2)));
+            let down = cell(q + vec2i(0, select(2, -2, q.y + 3 >= p.size.y)));
+            if DUAL == MERGE {
+                v = merged(v, up, down, rows);
+            } else {
+                v = select(v, 0.5 * (up + down), rows.xxyy);
+            }
+        }
+    }
+    if !PLAIN && (p.flags & STRIPES) != 0u {
         let c = q.x & 7;
         let g = vec2f(p.stripes[c >> 2u][c & 3], p.stripes[(c + 1) >> 2u][(c + 1) & 3]);
         v = select(v, min(v * g.xyxy, vec4f(p.white)), v > vec4f(64.0) & v < vec4f(p.white));

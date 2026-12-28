@@ -3,13 +3,15 @@
 //! wgpu runs on Vulkan (Windows, Linux), Metal (macOS) and DirectX 12.
 
 use crate::color;
-use crate::decode::Frame;
+use crate::decode::{Frame, Samples};
+use crate::focus::Mask;
 use crate::lut::Lut;
 use crate::player::Clip;
 use crate::settings::{Auto, Curve, Demosaic, Fixes, Look};
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
 use wgpu::TextureFormat as Tf;
+use std::cell::OnceCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::util::DeviceExt;
@@ -36,7 +38,6 @@ const DARK_FRAME: u32 = 1;
 const STRIPES: u32 = 2;
 const DUAL_ISO: u32 = 4;
 const REPAIR: u32 = 8;
-const MERGE: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -86,7 +87,10 @@ struct Pipelines {
     rcd_green: wgpu::ComputePipeline,
     rcd_diagonal: wgpu::ComputePipeline,
     rcd_finish: wgpu::ComputePipeline,
-    half_size: wgpu::ComputePipeline,
+    /// By how dual ISO is treated (not, merged, base ISO only) and whether
+    /// nothing else is left to do. Made when first needed.
+    half_size: [[OnceCell<wgpu::ComputePipeline>; 2]; 3],
+    dual_base: wgpu::ComputePipeline,
 }
 
 /// Everything sized for one clip.
@@ -105,6 +109,9 @@ struct Images {
     dark: Option<wgpu::Buffer>,
     mask: wgpu::Buffer,
     mask_count: usize,
+    mask_bits: Mask,
+    /// Positions set in the mask.
+    repairs: Vec<u32>,
     /// What the mask was built for: pan position, focus fix, bad pixel fix.
     mask_key: Option<((u16, u16), bool, bool)>,
     offsets: wgpu::Buffer,
@@ -114,6 +121,7 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipes: Pipelines,
+    raw: wgpu::ShaderModule,
     draw: wgpu::RenderPipeline,
     target_is_srgb: bool,
     raw_params: wgpu::Buffer,
@@ -253,20 +261,51 @@ fn lut_texture(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, data: &[[f
     device.create_texture_with_data(queue, &desc, wgpu::util::TextureDataOrder::LayerMajor, &bytes).create_view(&Default::default())
 }
 
+fn compute_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str, constants: &[(&str, f64)]) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: None,
+        module,
+        entry_point: Some(entry),
+        compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+        cache: None,
+    })
+}
+
+/// Replaces focus and bad pixels by the pair of neighbours in the same colour
+/// that agree best, as `patched` in raw.wgsl does. The processor is much faster
+/// at this than a small graphics chip. `rows` allows pairs above and below.
+fn repair(px: &[u16], w: usize, mask: &Mask, list: &[u32], rows: bool, mut put: impl FnMut(usize, u16)) {
+    let h = px.len() / w;
+    for &i in list {
+        let i = i as usize;
+        let (x, y) = (i % w, i / w);
+        let mut best = (u32::MAX, px[i]);
+        let mut try_pair = |a: Option<usize>, b: Option<usize>| {
+            let good = |j: Option<usize>| j.filter(|&j| !mask.get(j)).map(|j| px[j] as u32);
+            let (apart, v) = match (good(a), good(b)) {
+                (Some(a), Some(b)) => (a.abs_diff(b), (a + b) / 2),
+                // One neighbour alone says nothing about agreement.
+                (Some(v), None) | (None, Some(v)) => (u32::MAX - 1, v),
+                (None, None) => return,
+            };
+            if apart < best.0 {
+                best = (apart, v as u16);
+            }
+        };
+        try_pair((x >= 2).then(|| i - 2), (x + 2 < w).then_some(i + 2));
+        if rows {
+            try_pair((y >= 2).then(|| i - 2 * w), (y + 2 < h).then_some(i + 2 * w));
+        }
+        put(i, best.1);
+    }
+}
+
 impl Gpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: Tf) -> Gpu {
         let raw = device.create_shader_module(wgpu::include_wgsl!("shaders/raw.wgsl"));
         let display = device.create_shader_module(wgpu::include_wgsl!("shaders/display.wgsl"));
-        let compute = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &raw,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let compute = |entry: &str| compute_pipeline(device, &raw, entry, &[]);
         let pipes = Pipelines {
             unpack: compute("unpack"),
             fix_pixels: compute("fix_pixels"),
@@ -280,7 +319,8 @@ impl Gpu {
             rcd_green: compute("rcd_green"),
             rcd_diagonal: compute("rcd_diagonal"),
             rcd_finish: compute("rcd_finish"),
-            half_size: compute("half_size"),
+            half_size: Default::default(),
+            dual_base: compute("dual_base"),
         };
         let draw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("display"),
@@ -315,6 +355,7 @@ impl Gpu {
             device: device.clone(),
             queue: queue.clone(),
             pipes,
+            raw,
             draw,
             target_is_srgb: target.is_srgb(),
             raw_params: uniform("raw params", size_of::<RawParams>() as u64),
@@ -395,6 +436,8 @@ impl Gpu {
             dark: None,
             mask: storage("mask", count.div_ceil(32) * 4),
             mask_count: 0,
+            mask_bits: Mask::new(0, 0),
+            repairs: vec![],
             mask_key: None,
             offsets: storage("noise offsets", (w + h) as u64 * 8),
         });
@@ -414,7 +457,8 @@ impl Gpu {
         }
     }
 
-    pub fn upload(&mut self, frame: &Frame) {
+    /// Hands the recorded samples over, with these ones replaced.
+    fn upload(&mut self, frame: &Frame, replaced: &[(u32, u16)]) {
         let Some(im) = &mut self.images else { return };
         let b = frame.bytes();
         let whole = (b.len() & !3).min(im.recorded.size() as usize);
@@ -423,7 +467,14 @@ impl Gpu {
         tail[..rest].copy_from_slice(&b[whole..whole + rest]);
         let has_tail = rest > 0 && whole < im.recorded.size() as usize;
         let Some(shared) = &mut im.shared else {
-            self.queue.write_buffer(&im.recorded, 0, &b[..whole]);
+            let mut changed = std::borrow::Cow::Borrowed(&b[..whole]);
+            for (i, v) in replaced {
+                let at = *i as usize * 2;
+                if at + 2 <= whole {
+                    changed.to_mut()[at..at + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            self.queue.write_buffer(&im.recorded, 0, &changed);
             if has_tail {
                 self.queue.write_buffer(&im.recorded, whole as u64, &tail);
             }
@@ -435,6 +486,12 @@ impl Gpu {
             to.slice(..whole).copy_from_slice(&b[..whole]);
             if has_tail {
                 to.slice(whole..whole + 4).copy_from_slice(&tail);
+            }
+            for (i, v) in replaced {
+                let at = *i as usize * 2;
+                if at + 2 <= whole {
+                    to.slice(at..at + 2).copy_from_slice(&v.to_le_bytes());
+                }
             }
         }
         next.unmap();
@@ -448,8 +505,8 @@ impl Gpu {
         !every_pixel && clip.mlv.width % 2 == 0
     }
 
-    /// Develops the frame passed to the last [`Gpu::upload`]. At half size it
-    /// takes a fraction of the work, see [`Gpu::can_halve`].
+    /// Develops a frame. At half size it takes a fraction of the work, see
+    /// [`Gpu::can_halve`].
     pub fn develop(&mut self, clip: &Clip, frame: &Frame, fixes: &Fixes, half: bool) {
         let Some(im) = &mut self.images else { return };
         if im.use_small != half {
@@ -465,11 +522,24 @@ impl Gpu {
             self.queue.write_buffer(&im.mask, 0, bytemuck::cast_slice(&mask.bits));
             im.mask_count = mask.count;
             im.mask_key = Some(key);
+            im.repairs = (0..w * h).filter(|&i| mask.get(i as usize)).collect();
+            im.mask_bits = mask;
         }
 
         let a = &clip.analysis;
         let recorded_dual = a.dual_iso.filter(|_| !frame.single_iso);
         let dual = recorded_dual.filter(|_| on && fixes.dual_iso != Auto::Off);
+        let mut replaced = vec![];
+        let repaired = half && im.mask_count > 0 && match &frame.samples {
+            Samples::Unpacked(px) if px.len() == (w * h) as usize => {
+                replaced.reserve(im.repairs.len());
+                repair(px, w as usize, &im.mask_bits, &im.repairs, recorded_dual.is_none(), |i, v| replaced.push((i as u32, v)));
+                true
+            }
+            _ => false,
+        };
+        self.upload(frame, &replaced);
+        let Some(im) = &mut self.images else { return };
         let stripes = on
             && match fixes.stripes {
                 Auto::Off => false,
@@ -486,8 +556,7 @@ impl Gpu {
                 | if stripes { STRIPES } else { 0 }
                 // Also set when the merge is off, because pixel repair depends on it.
                 | if recorded_dual.is_some() { DUAL_ISO } else { 0 }
-                | if im.mask_count > 0 { REPAIR } else { 0 }
-                | if dual.is_some() { MERGE } else { 0 },
+                | if im.mask_count > 0 && !repaired { REPAIR } else { 0 },
             scale: k,
             black: clip.mlv.black as f32,
             white: (clip.mlv.white - clip.mlv.black) as f32 * k,
@@ -529,7 +598,13 @@ impl Gpu {
                     (3, im.mask.as_entire_binding()),
                     (11, tex(&im.small)),
                 ];
-                run(&p.half_size, (w.div_ceil(16), h.div_ceil(16)), &used);
+                let kind = if dual.is_some() { 1 } else if recorded_dual.is_some() { 2 } else { 0 };
+                let plain = frame.bits == 16 && params.flags & (DARK_FRAME | STRIPES | REPAIR) == 0;
+                let pipe = p.half_size[kind][plain as usize].get_or_init(|| {
+                    let constants = [("DUAL", kind as f64), ("PLAIN", plain as u32 as f64)];
+                    compute_pipeline(&self.device, &self.raw, "half_size", &constants)
+                });
+                run(pipe, (w.div_ceil(16), h.div_ceil(16)), &used);
                 drop(pass);
                 self.queue.submit([enc.finish()]);
                 return;
@@ -551,8 +626,9 @@ impl Gpu {
                 run(&p.noise_apply, tiles, &[(5, off), (6, tex(&im.raw[cur])), (7, tex(&im.raw[1 - cur]))]);
                 cur = 1 - cur;
             }
-            if dual.is_some() {
-                run(&p.dual_iso, tiles, &[(6, tex(&im.raw[cur])), (7, tex(&im.raw[1 - cur]))]);
+            if recorded_dual.is_some() {
+                let pipe = if dual.is_some() { &p.dual_iso } else { &p.dual_base };
+                run(pipe, tiles, &[(6, tex(&im.raw[cur])), (7, tex(&im.raw[1 - cur]))]);
                 cur = 1 - cur;
             }
             if on && fixes.chroma_smooth > 0 {
