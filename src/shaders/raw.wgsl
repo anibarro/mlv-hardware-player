@@ -23,6 +23,7 @@ const DARK_FRAME = 1u;
 const STRIPES = 2u;
 const DUAL_ISO = 4u;
 const REPAIR = 8u;
+const MERGE = 16u;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> bits_in: array<u32>;
@@ -507,8 +508,8 @@ fn rcd_finish(@builtin(global_invocation_id) id: vec3u) {
 // ---------------------------------------------------------------- half size
 
 // For slow graphics cards while a clip plays: straight from the recorded bits
-// to one pixel for each cell of four, without neighbours or anything stored in
-// between.
+// to one pixel for each cell of four, with nothing stored in between. The width
+// is even here.
 
 fn dead(q: vec2i) -> bool {
     let i = u32(q.y * p.size.x + q.x);
@@ -519,7 +520,9 @@ fn dead(q: vec2i) -> bool {
 fn patched(q: vec2i) -> f32 {
     var best = 1e9;
     var v = 0.0;
-    for (var i = 0; i < 2; i++) {
+    // Rows two apart have different exposures in dual ISO: stay in the row.
+    let dirs = select(2, 1, (p.flags & DUAL_ISO) != 0u);
+    for (var i = 0; i < dirs; i++) {
         let d = select(vec2i(0, 2), vec2i(2, 0), i == 0);
         let a = mirror(q - d);
         let b = mirror(q + d);
@@ -537,26 +540,65 @@ fn patched(q: vec2i) -> f32 {
     return select(v, level(q.x, q.y), best == 1e9);
 }
 
-@compute @workgroup_size(8, 8)
-fn half_size(@builtin(global_invocation_id) id: vec3u) {
-    let q = 2 * vec2i(id.xy);
-    if !inside(q + 1) { return; }
+// Red, both greens and blue of the cell that begins at q.
+fn cell(q: vec2i) -> vec4f {
+    let i = u32(q.y * p.size.x + q.x);
+    let below = i + u32(p.size.x);
     var v: vec4f;
-    if p.bits == 16u && (p.size.x & 1) == 0 && (p.flags & DARK_FRAME) == 0u {
+    if p.bits == 16u && (p.flags & DARK_FRAME) == 0u {
         // Two samples in each word.
-        let i = u32(q.y * p.size.x + q.x) >> 1u;
-        let a = bits_in[i];
-        let b = bits_in[i + (u32(p.size.x) >> 1u)];
+        let a = bits_in[i >> 1u];
+        let b = bits_in[below >> 1u];
         v = (vec4f(vec4u(a & 0xffffu, a >> 16u, b & 0xffffu, b >> 16u)) - p.black) * p.scale;
     } else {
         v = vec4f(level(q.x, q.y), level(q.x + 1, q.y), level(q.x, q.y + 1), level(q.x + 1, q.y + 1));
     }
     if (p.flags & REPAIR) != 0u {
-        for (var k = 0; k < 4; k++) {
-            let c = q + vec2i(k & 1, k >> 1u);
-            if dead(c) { v[k] = patched(c); }
+        let bad = ((mask[i >> 5u] >> (i & 31u)) & 3u) | (((mask[below >> 5u] >> (below & 31u)) & 3u) << 2u);
+        if bad != 0u {
+            for (var k = 0; k < 4; k++) {
+                if ((bad >> u32(k)) & 1u) != 0u { v[k] = patched(q + vec2i(k & 1, k >> 1u)); }
+            }
         }
     }
+    return v;
+}
+
+// The highest value in each row of a cell, or in all of it if both rows have
+// the same exposure.
+fn tops(v: vec4f, alike: bool) -> vec4f {
+    let t = max(v.xz, v.yw);
+    return select(t.xxyy, vec4f(max(t.x, t.y)), alike);
+}
+
+// The same idea as `dual_iso`, without looking for edges: the cells above and
+// below have the other exposure everywhere.
+fn merged(q: vec2i, v: vec4f) -> vec4f {
+    let up = cell(q + vec2i(0, select(-2, 2, q.y < 2)));
+    let down = cell(q + vec2i(0, select(2, -2, q.y + 3 >= p.size.y)));
+    let other = 0.5 * (up + down);
+    let rows = ((vec2i(q.y, q.y + 1) - p.dark_row + 4) & vec2i(3)) >= vec2i(2);
+    let high = rows.xxyy;
+    let alike = rows.x == rows.y;
+    let top = tops(v, alike);
+    let other_top = tops(max(up, down), alike);
+
+    let from_high = mix((v - p.diso_offset) / p.diso_gain, other, smoothstep(vec4f(0.80), vec4f(0.95), top / p.white));
+    let clean = 1.0 - smoothstep(vec4f(0.1), vec4f(0.5), top * p.diso_gain / p.white);
+    let usable = 1.0 - smoothstep(vec4f(0.80), vec4f(0.95), other_top / p.white);
+    let from_low = mix(v, (other - p.diso_offset) / p.diso_gain, clean * usable);
+    // See `sun`.
+    let low = select(v, other, high);
+    let blown = smoothstep(0.70, 0.78, min(min(low.x, low.y), min(low.z, low.w)) / p.white);
+    return mix(select(from_low, from_high, high), vec4f(p.white), blown);
+}
+
+@compute @workgroup_size(8, 8)
+fn half_size(@builtin(global_invocation_id) id: vec3u) {
+    let q = 2 * vec2i(id.xy);
+    if !inside(q + 1) { return; }
+    var v = cell(q);
+    if (p.flags & MERGE) != 0u { v = merged(q, v); }
     if (p.flags & STRIPES) != 0u {
         let c = q.x & 7;
         let g = vec2f(p.stripes[c >> 2u][c & 3], p.stripes[(c + 1) >> 2u][(c + 1) & 3]);

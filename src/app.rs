@@ -676,7 +676,7 @@ impl App {
             if fresh.is_some() || l.half {
                 v.gpu.upload(&frame);
             }
-            l.half = half && Gpu::can_halve(&l.clip, &frame, &self.fixes);
+            l.half = half && Gpu::can_halve(&l.clip, &self.fixes);
             v.gpu.develop(&l.clip, &frame, &self.fixes, l.half);
             l.shown = Some((frame, self.fixes));
         }

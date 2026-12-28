@@ -7,7 +7,7 @@ const HELP: &str = "usage: mlv-synth OUT.MLV [option=value ...]
   lossless=1  frames=48  fps=23976/1000  audio=1  focus=1  stripes=0  hot=40
   noise=3  dual_iso=1 (ratio)  sampling=3,3  split=0 (frames per file)
   range=12952 (levels above black)  white_error=1 (header against real)
-  single_iso=0 (frames before dual ISO starts)  late_start=0  sun=0";
+  single_iso=0 (frames before dual ISO starts)  late_start=0  sun=0  dark_row=0";
 
 fn pair<T: std::str::FromStr>(v: &str, sep: char) -> Option<(T, T)> {
     let (a, b) = v.split_once(sep)?;
@@ -30,6 +30,7 @@ fn set(s: &mut Spec, key: &str, v: &str) -> Option<()> {
         "hot" => s.hot_pixels = v.parse().ok()?,
         "noise" => s.noise = v.parse().ok()?,
         "dual_iso" => s.dual_iso = v.parse().ok()?,
+        "dark_row" => s.dark_row = v.parse().ok()?,
         "single_iso" => s.single_iso = v.parse().ok()?,
         "sun" => s.sun = v == "1",
         "late_start" => s.late_start = v == "1",
