@@ -1419,7 +1419,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 GNU General Public License v3.0 or later
 
 Used by:
-  mlv-player 0.7.0
+  mlv-player 0.7.1
 --------------------------------------------------------------------------------
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
@@ -2101,9 +2101,9 @@ Public License instead of this License.  But first, please read
 GNU General Public License v3.0 or later
 
 Used by:
-  mlv-explorer 0.7.0
-  mlv-finder 0.7.0
-  mlv-setup 0.7.0
+  mlv-explorer 0.7.1
+  mlv-finder 0.7.1
+  mlv-setup 0.7.1
 --------------------------------------------------------------------------------
 GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007
