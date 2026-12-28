@@ -53,7 +53,6 @@ fn render(clip: &Clip, fixes: &Fixes, look: &Look, index: usize) -> Vec<u8> {
     let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
     gpu.set_clip(clip).unwrap();
     let f = clip.decode(index).unwrap();
-    gpu.upload(&f);
     gpu.develop(clip, &f, fixes, false);
     gpu.render_image(clip, look, clip.mlv.width, clip.mlv.height).unwrap()
 }
@@ -311,7 +310,6 @@ fn thumbnail_matches_the_player() {
         let mut gpu = Gpu::new(&device, &queue, eframe::wgpu::TextureFormat::Rgba8Unorm);
         gpu.set_clip(&clip).unwrap();
         let f = clip.decode(1).unwrap();
-        gpu.upload(&f);
         gpu.develop(&clip, &f, &Fixes::default(), false);
         let full = gpu.render_image(&clip, &clip.default_look(), t.width, t.height).unwrap();
         let db = psnr(&t.rgba, &full);
@@ -341,7 +339,6 @@ fn small_pictures_keep_highlights_white() {
     });
     f.samples = mlvplay::decode::Samples::Unpacked(px.collect());
     f.bits = 16;
-    gpu.upload(&f);
     gpu.develop(&clip, &f, &Fixes { enabled: false, ..Fixes::default() }, false);
     // One pixel for a pair of stripes.
     let img = gpu.render_image(&clip, &look, w as u32 / 16, h as u32 / 16).unwrap();
@@ -379,7 +376,6 @@ fn works_within_the_limits_of_a_raspberry_pi() {
     for i in [0, 1, 2, 0, 2, 1] {
         for i in [(i + 1) % 3, i] {
             let f = clip.decode(i).unwrap();
-            gpu.upload(&f);
             gpu.develop(&clip, &f, &fixes, false);
         }
         let img = gpu.render_image(&clip, &linear(&clip), clip.mlv.width, clip.mlv.height).unwrap();
@@ -394,7 +390,6 @@ fn shrink(clip: &Clip, fixes: &Fixes, half: bool) -> Vec<u8> {
     gpu.set_clip(clip).unwrap();
     let f = clip.decode(1).unwrap();
     assert!(Gpu::can_halve(clip, fixes));
-    gpu.upload(&f);
     gpu.develop(clip, &f, fixes, half);
     gpu.render_image(clip, &linear(clip), clip.mlv.width / 4, clip.mlv.height / 4).unwrap()
 }
@@ -450,7 +445,6 @@ fn unmerged_dual_iso_looks_the_same_at_any_size() {
         gpu.set_clip(&clip).unwrap();
         let f = clip.decode(1).unwrap();
         for (demosaic, half) in [(Demosaic::Bilinear, true), (Demosaic::Bilinear, false), (Demosaic::Malvar, false), (Demosaic::Rcd, false)] {
-            gpu.upload(&f);
             gpu.develop(&clip, &f, &Fixes { enabled: false, demosaic, ..Fixes::default() }, half);
             let mut worst = 0;
             for percent in [35, 47, 53, 61, 74, 88, 97, 100, 112, 137] {

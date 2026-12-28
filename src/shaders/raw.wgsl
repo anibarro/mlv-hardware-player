@@ -23,8 +23,6 @@ const DARK_FRAME = 1u;
 const STRIPES = 2u;
 const DUAL_ISO = 4u;
 const REPAIR = 8u;
-const MERGE = 16u;
-const BASE = 32u;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> bits_in: array<u32>;
@@ -524,6 +522,17 @@ fn rcd_finish(@builtin(global_invocation_id) id: vec3u) {
 // For slow graphics cards while a clip plays: straight from the recorded bits
 // to one pixel for each cell of four, with nothing stored in between. The width
 // is even here.
+//
+// Each kind of clip gets a program of its own through these constants. The
+// compilers for small graphics chips make large programs slow even where most of
+// their code is skipped.
+
+const MERGE = 1u;
+const BASE = 2u;
+// What to do with dual ISO, 0 for clips with one exposure.
+override DUAL = 0u;
+// Two samples in each word, and nothing to repair or to correct.
+override PLAIN = false;
 
 fn dead(q: vec2i) -> bool {
     let i = u32(q.y * p.size.x + q.x);
@@ -559,15 +568,14 @@ fn cell(q: vec2i) -> vec4f {
     let i = u32(q.y * p.size.x + q.x);
     let below = i + u32(p.size.x);
     var v: vec4f;
-    if p.bits == 16u && (p.flags & DARK_FRAME) == 0u {
-        // Two samples in each word.
+    if PLAIN || (p.bits == 16u && (p.flags & DARK_FRAME) == 0u) {
         let a = bits_in[i >> 1u];
         let b = bits_in[below >> 1u];
         v = (vec4f(vec4u(a & 0xffffu, a >> 16u, b & 0xffffu, b >> 16u)) - p.black) * p.scale;
     } else {
         v = vec4f(level(q.x, q.y), level(q.x + 1, q.y), level(q.x, q.y + 1), level(q.x + 1, q.y + 1));
     }
-    if (p.flags & REPAIR) != 0u {
+    if !PLAIN && (p.flags & REPAIR) != 0u {
         let bad = ((mask[i >> 5u] >> (i & 31u)) & 3u) | (((mask[below >> 5u] >> (below & 31u)) & 3u) << 2u);
         if bad != 0u {
             for (var k = 0; k < 4; k++) {
@@ -609,20 +617,20 @@ fn half_size(@builtin(global_invocation_id) id: vec3u) {
     let q = 2 * vec2i(id.xy);
     if !inside(q + 1) { return; }
     var v = cell(q);
-    if (p.flags & (MERGE | BASE)) != 0u {
+    if DUAL != 0u {
         // Which rows have the high ISO.
         let rows = ((vec2i(q.y, q.y + 1) - p.dark_row + 4) & vec2i(3)) >= vec2i(2);
-        if (p.flags & MERGE) != 0u || any(rows) {
+        if DUAL == MERGE || any(rows) {
             let up = cell(q + vec2i(0, select(-2, 2, q.y < 2)));
             let down = cell(q + vec2i(0, select(2, -2, q.y + 3 >= p.size.y)));
-            if (p.flags & MERGE) != 0u {
+            if DUAL == MERGE {
                 v = merged(v, up, down, rows);
             } else {
                 v = select(v, 0.5 * (up + down), rows.xxyy);
             }
         }
     }
-    if (p.flags & STRIPES) != 0u {
+    if !PLAIN && (p.flags & STRIPES) != 0u {
         let c = q.x & 7;
         let g = vec2f(p.stripes[c >> 2u][c & 3], p.stripes[(c + 1) >> 2u][(c + 1) & 3]);
         v = select(v, min(v * g.xyxy, vec4f(p.white)), v > vec4f(64.0) & v < vec4f(p.white));

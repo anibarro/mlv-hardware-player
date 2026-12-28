@@ -494,7 +494,6 @@ impl App {
         let (w, h) = ((w * k) as u32, (h * k) as u32);
         let r = g.set_clip(&l.clip).and_then(|_| {
             g.set_lut(self.lut.as_deref());
-            g.upload(frame);
             g.develop(&l.clip, frame, &self.fixes, false);
             save_png(path, &g.render_image(&l.clip, &self.look, w, h)?, w, h)
         });
@@ -673,9 +672,6 @@ impl App {
                 l.late += frame.index.saturating_sub(s + 1).min(100) as u64;
             }
             let mut v = self.view.lock().unwrap();
-            if fresh.is_some() || l.half {
-                v.gpu.upload(&frame);
-            }
             l.half = half && Gpu::can_halve(&l.clip, &self.fixes);
             v.gpu.develop(&l.clip, &frame, &self.fixes, l.half);
             l.shown = Some((frame, self.fixes));

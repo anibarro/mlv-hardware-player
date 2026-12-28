@@ -102,10 +102,12 @@ To update, open the new version and click **Update the installed player**.
 after installing. File managers that use the same thumbnail system may show them
 too, but this hasn't been tried, and GNOME's and KDE's probably don't.
 
-**Raspberry Pi 5.** It needs the 64 bit version of Raspberry Pi OS. Its graphics chip is much weaker than a computer's, so the
-player starts there with **Play at half size** on, Sensor fixes and Rebuild clipped
-highlights off, and Demosaic on Fast. If you see regular dots, turn Sensor fixes on. They
-also merge dual ISO clips, which has less noise and more detail. Clips wider or higher than 4096 pixels don't open.
+**Raspberry Pi 5.** It needs the 64 bit version of Raspberry Pi OS. Its graphics
+chip is much weaker than a computer's, so the player starts there with **Play at
+half size** on, Sensor fixes and Rebuild clipped highlights off, and Demosaic on
+Fast. If you see regular dots, turn Sensor fixes on. They also merge dual ISO clips,
+which has less noise and more detail. Clips wider or higher than 4096 pixels don't
+open.
 
 **Removing it.** Right-click MLV Player in the applications menu and choose
 **Uninstall**, or run `~/.local/share/mlv-player/AppRun --uninstall`.

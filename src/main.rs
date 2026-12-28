@@ -185,7 +185,6 @@ impl Offline {
 
     fn render(&mut self, index: usize) -> Result<Vec<u8>, String> {
         let f = self.clip.decode(index)?;
-        self.gpu.upload(&f);
         self.gpu.develop(&self.clip, &f, &self.fixes, false);
         self.gpu.render_image(&self.clip, &self.look, self.size.0, self.size.1)
     }
@@ -210,7 +209,6 @@ fn bench(a: &Args, file: &Path) -> Result<(), String> {
     println!("decode: {:.1} ms per frame on one core", one * 1e3);
     let mut time = |what: &str, fixes: &Fixes, half: bool| -> Result<(), String> {
         let mut run = |f: &mlvplay::decode::Frame| -> Result<(), String> {
-            o.gpu.upload(f);
             o.gpu.develop(&o.clip, f, fixes, half && Gpu::can_halve(&o.clip, fixes));
             o.gpu.wait()
         };
