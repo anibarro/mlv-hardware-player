@@ -187,7 +187,7 @@ fn dual_iso_is_merged() {
     let s = Spec { dual_iso: 8.0, noise: 6.0, camera: 0x8000_0285, ..plain() };
     let clip = dir.clip(&s);
     let d = clip.analysis.dual_iso.expect("detected");
-    assert!((d.gain / 8.0 - 1.0).abs() < 0.03 && d.offset.abs() < 20.0 && d.dark_row == 0, "{d:?}");
+    assert!((d.gain / 8.0 - 1.0).abs() < 0.03 && d.low_black.abs() < 3.0 && d.dark_row == 0, "{d:?}");
     let want = truth(&s, &clip, 1);
     let off = psnr(&render(&clip, &Fixes { dual_iso: Auto::Off, ..Fixes::default() }, &linear(&clip), 1), &want);
     let on = psnr(&render(&clip, &Fixes::default(), &linear(&clip), 1), &want);
@@ -195,6 +195,31 @@ fn dual_iso_is_merged() {
     // Without the merge, the base ISO alone has less detail and more noise.
     assert!(on > 41.5 && off > 38.0 && on > off + 1.0, "{off:.1} -> {on:.1} dB");
     assert!(dir.clip(&Spec { noise: 6.0, ..plain() }).analysis.dual_iso.is_none());
+}
+
+/// Lossless modes with fewer bits have so few levels that noise in the low ISO
+/// weighs a lot. It once passed for a wrong black level, which took red and blue
+/// away from the shadows.
+#[test]
+fn dual_iso_with_few_levels_keeps_shadows_neutral() {
+    let dir = Temp::new("diso-few");
+    let s = Spec { dual_iso: 8.0, noise: 3.0, range: 853, ..plain() };
+    let clip = dir.clip(&s);
+    let d = clip.analysis.dual_iso.expect("detected");
+    println!("{d:?}");
+    assert!((d.gain / 8.0 - 1.0).abs() < 0.03 && d.low_black.abs() < 1.0, "{d:?}");
+    let look = linear(&clip);
+    let img = render(&clip, &Fixes::default(), &look, 1);
+    // The dark end of the grey ramp at the bottom.
+    let (w, h) = (s.width as usize, s.height as usize);
+    let mut sum = [0f32; 3];
+    for y in h * 88 / 100..h * 98 / 100 {
+        for x in w / 10..w / 2 {
+            (0..3).for_each(|c| sum[c] += img[(y * w + x) * 4 + c] as f32);
+        }
+    }
+    println!("{sum:?}");
+    assert!((sum[0] / sum[1] - 1.0).abs() < 0.1 && (sum[2] / sum[1] - 1.0).abs() < 0.1, "{sum:?}");
 }
 
 #[test]

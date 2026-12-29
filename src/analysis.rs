@@ -10,9 +10,11 @@ use crate::mlv::Mlv;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DualIso {
-    /// bright row = gain * dark row + offset
+    /// high ISO row = gain * (low ISO row - low_black)
     pub gain: f32,
-    pub offset: f32,
+    /// How far black is off in the low ISO rows. The high ISO sets the black
+    /// level: its own error shrinks with the gain when it is scaled down.
+    pub low_black: f32,
     pub dark_row: u32,
 }
 
@@ -357,43 +359,57 @@ pub fn is_single_iso(m: &Mlv, f: &Frame) -> bool {
     low * m.scale14() > 100.0 && high < 0.8 * (m.white - m.black) as f32 && high < 1.1 * low
 }
 
+/// Every threshold follows the clip's own range: lossless modes with fewer bits
+/// may have less than a thousand levels between black and white.
 fn match_exposures(img: &Image, dark_row: u32) -> Option<DualIso> {
-    let mut pairs: Vec<(f32, f32)> = vec![];
+    let white = img.white as f32;
+    // Low ISO rows above and below, and the high ISO one between them. Pairs are
+    // only ever picked by the high ISO, which has far less noise. Picking by the
+    // other one keeps its noise peaks, and that looks like a wrong black level.
+    let mut pairs: Vec<(f32, f32, f32)> = vec![];
     for y in 4..img.h.saturating_sub(4) {
         if (y as u32 + 4 - dark_row) % 4 < 2 {
             continue;
         }
         for x in (y % 7..img.w).step_by(7) {
             let i = y * img.w + x;
-            let (up, dn, b) = (img.px[i - 2 * img.w], img.px[i + 2 * img.w], img.px[i]);
-            let d = (up + dn) as f32 / 2.0;
-            if d > 32.0 && b > 0 && (b as f32) < img.white as f32 * 0.8 && ((up - dn).abs() as f32) < d * 0.15 {
-                pairs.push((d, b as f32));
+            let b = img.px[i] as f32;
+            if b > white * 0.02 && b < white * 0.8 {
+                pairs.push((img.px[i - 2 * img.w] as f32, img.px[i + 2 * img.w] as f32, b));
             }
         }
     }
     if pairs.len() < 200 {
         return None;
     }
-    let mut r: Vec<f32> = pairs.iter().map(|p| p.1 / p.0).collect();
+    let mut r: Vec<f32> = pairs.iter().map(|p| (p.0 + p.1) / 2.0 / p.2).collect();
     let mid = r.len() / 2;
     let median = *r.select_nth_unstable_by(mid, f32::total_cmp).1;
-    // Refine with a straight line through the well-behaved pairs.
+    if median <= 0.0 {
+        return None;
+    }
+    // Refine with a straight line through the well-behaved pairs: the low ISO as
+    // a function of the high one, as the noise is in the former.
     let (mut n, mut sx, mut sy, mut sxx, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
-    for &(d, b) in pairs.iter().filter(|p| (p.1 / p.0 / median - 1.0).abs() < 0.2) {
+    for &(up, dn, b) in &pairs {
+        let (d, expected) = ((up + dn) / 2.0, b * median);
+        let near = 0.15 * expected + 4.0 * img.step;
+        if (up - dn).abs() > near || (d - expected).abs() > near {
+            continue;
+        }
         let (d, b) = (d as f64, b as f64);
         n += 1.0;
-        sx += d;
-        sy += b;
-        sxx += d * d;
-        sxy += d * b;
+        sx += b;
+        sy += d;
+        sxx += b * b;
+        sxy += b * d;
     }
     let det = n * sxx - sx * sx;
-    let gain = (n * sxy - sx * sy) / det;
-    let offset = (sy - gain * sx) / n;
-    let fits = det > 0.0 && (gain as f32 / median - 1.0).abs() < 0.15 && offset.abs() < 300.0;
-    let (gain, offset) = if fits { (gain as f32, offset as f32) } else { (median, 0.0) };
-    Some(DualIso { gain, offset, dark_row })
+    let slope = (n * sxy - sx * sy) / det;
+    let low_black = ((sy - slope * sx) / n) as f32;
+    let fits = n >= 200.0 && det > 0.0 && (slope as f32 / median - 1.0).abs() < 0.25 && low_black.abs() < white * 0.003;
+    let (slope, low_black) = if fits { (slope as f32, low_black) } else { (median, 0.0) };
+    Some(DualIso { gain: 1.0 / slope, low_black, dark_row })
 }
 
 /// Grey-world estimate, limited to plausible light sources.

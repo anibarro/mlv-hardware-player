@@ -13,7 +13,7 @@ struct Params {
     demosaic: u32,    // 0 bilinear, 1 Malvar
     dark_row: i32,
     diso_gain: f32,
-    diso_offset: f32,
+    diso_black: f32,  // black of the low ISO rows, where the high ISO has 0
     chroma: i32,      // 2, 3 or 5
     stripes: array<vec4f, 2>,
     gains: vec4f,     // rough white balance, only for demosaicing
@@ -254,11 +254,11 @@ fn dual_iso(@builtin(global_invocation_id) id: vec3u) {
     let blown = sun(q);
     if ((q.y - p.dark_row + 4) & 3) >= 2 {
         let clipped = smoothstep(0.80, 0.95, top / p.white);
-        put(q, mix(mix((v - p.diso_offset) / p.diso_gain, other.x, clipped), p.white, blown));
+        put(q, mix(mix(v / p.diso_gain, other.x - p.diso_black, clipped), p.white, blown));
     } else {
         let clean = 1.0 - smoothstep(0.1, 0.5, top * p.diso_gain / p.white);
         let usable = 1.0 - smoothstep(0.80, 0.95, other.y / p.white);
-        put(q, mix(mix(v, (other.x - p.diso_offset) / p.diso_gain, clean * usable), p.white, blown));
+        put(q, mix(mix(v - p.diso_black, other.x / p.diso_gain, clean * usable), p.white, blown));
     }
 }
 
@@ -602,10 +602,10 @@ fn merged(v: vec4f, up: vec4f, down: vec4f, rows: vec2<bool>) -> vec4f {
     let top = tops(v, alike);
     let other_top = tops(max(up, down), alike);
 
-    let from_high = mix((v - p.diso_offset) / p.diso_gain, other, smoothstep(vec4f(0.80), vec4f(0.95), top / p.white));
+    let from_high = mix(v / p.diso_gain, other - p.diso_black, smoothstep(vec4f(0.80), vec4f(0.95), top / p.white));
     let clean = 1.0 - smoothstep(vec4f(0.1), vec4f(0.5), top * p.diso_gain / p.white);
     let usable = 1.0 - smoothstep(vec4f(0.80), vec4f(0.95), other_top / p.white);
-    let from_low = mix(v, (other - p.diso_offset) / p.diso_gain, clean * usable);
+    let from_low = mix(v - p.diso_black, other / p.diso_gain, clean * usable);
     // See `sun`.
     let low = select(v, other, high);
     let blown = smoothstep(0.70, 0.78, min(min(low.x, low.y), min(low.z, low.w)) / p.white);
