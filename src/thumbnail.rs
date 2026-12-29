@@ -66,9 +66,11 @@ pub fn render(clip: &Clip, index: usize, max: u32) -> Result<Thumbnail, String> 
             // The brighter exposure has far less noise, as long as it isn't blown.
             if let Some(d) = dual.filter(|_| !sun && y + 3 < h) {
                 let (bright, top) = cell_at(y + 2);
-                if top < 0.8 {
-                    cell = bright.map(|(v, n)| ((v - n as f32 * d.offset / white) / d.gain, n));
-                }
+                cell = if top < 0.8 {
+                    bright.map(|(v, n)| (v / d.gain, n))
+                } else {
+                    cell.map(|(v, n)| (v - n as f32 * d.low_black / white, n))
+                };
             }
             for c in 0..3 {
                 // A repaired pixel takes its neighbour's value.
