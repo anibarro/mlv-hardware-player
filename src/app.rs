@@ -68,7 +68,7 @@ fn open_window(file: Option<PathBuf>, screen: StartScreen) -> Result<(), String>
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MLV Player")
+            .with_title(TITLE)
             .with_icon(window_icon())
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([640.0, 400.0])
@@ -269,6 +269,7 @@ struct App {
     start_screen: StartScreen,
 }
 
+const TITLE: &str = concat!("MLV Player ", env!("CARGO_PKG_VERSION"));
 const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
 const ICON: Vec2 = vec2(34.0, 34.0);
 const PLAY: f32 = 42.0;
@@ -424,7 +425,7 @@ impl App {
         self.look = Look { use_lut: self.look.use_lut, curve: self.look.curve, ..self.first_look(Some(&clip)) };
         self.zoom = 0.0;
         let name = clip.mlv.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - MLV Player")));
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - {TITLE}")));
         if let Some(w) = clip.mlv.warnings.first() {
             let more = clip.mlv.warnings.len() - 1;
             self.say(if more > 0 { format!("{w} (and {more} more, see clip details)") } else { w.clone() });
