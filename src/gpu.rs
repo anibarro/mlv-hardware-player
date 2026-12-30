@@ -272,32 +272,48 @@ fn compute_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &
     })
 }
 
-/// Replaces focus and bad pixels by the pair of neighbours in the same colour
-/// that agree best, as `patched` in raw.wgsl does. The processor is much faster
-/// at this than a small graphics chip. `rows` allows pairs above and below.
-fn repair(px: &[u16], w: usize, mask: &Mask, list: &[u32], rows: bool, mut put: impl FnMut(usize, u16)) {
-    let h = px.len() / w;
-    for &i in list {
-        let i = i as usize;
-        let (x, y) = (i % w, i / w);
-        let mut best = (u32::MAX, px[i]);
-        let mut try_pair = |a: Option<usize>, b: Option<usize>| {
-            let good = |j: Option<usize>| j.filter(|&j| !mask.get(j)).map(|j| px[j] as u32);
-            let (apart, v) = match (good(a), good(b)) {
-                (Some(a), Some(b)) => (a.abs_diff(b), (a + b) / 2),
-                // One neighbour alone says nothing about agreement.
-                (Some(v), None) | (None, Some(v)) => (u32::MAX - 1, v),
-                (None, None) => return,
-            };
-            if apart < best.0 {
-                best = (apart, v as u16);
-            }
-        };
-        try_pair((x >= 2).then(|| i - 2), (x + 2 < w).then_some(i + 2));
-        if rows {
-            try_pair((y >= 2).then(|| i - 2 * w), (y + 2 < h).then_some(i + 2 * w));
+/// Rebuilds focus and bad pixels the way `fix_pixels` in raw.wgsl does. The
+/// processor is much faster at this than a small graphics chip. `rows` allows
+/// neighbours above and below.
+fn repair(px: &[u16], w: usize, levels: (i32, i32), mask: &Mask, list: &[u32], rows: bool, mut put: impl FnMut(usize, u16)) {
+    let (black, white) = (levels.0 as f32, levels.1 as f32);
+    let (w, h) = (w as i32, (px.len() / w) as i32);
+    let mirror = |v: i32, size: i32| size - 1 - (size - 1 - v.abs()).abs();
+    let index = |x: i32, y: i32| (mirror(y, h) * w + mirror(x, w)) as usize;
+    let pair = |x: i32, y: i32, dx: i32, dy: i32| {
+        let (i, j) = (index(x - dx, y - dy), index(x + dx, y + dy));
+        let (a, b) = (px[i] as f32 - black, px[j] as f32 - black);
+        // A repaired pixel is no guide, unless there is nothing else.
+        match (mask.get(i), mask.get(j)) {
+            (true, false) => b,
+            (false, true) => a,
+            _ => 0.5 * (a + b),
         }
-        put(i, best.1);
+    };
+    let beside = |x, y| if rows { 0.5 * (pair(x, y, 1, 0) + pair(x, y, 0, 1)) } else { pair(x, y, 1, 0) };
+    let steps = &[(2, 0), (-2, 0), (0, 2), (0, -2)][..if rows { 4 } else { 2 }];
+    // Keeps ratios sane in the noise.
+    let e = 0.008 * (white - black);
+    for &i in list {
+        let (x, y) = (i as i32 % w, i as i32 / w);
+        let here = beside(x, y);
+        let (mut v, mut there, mut weight) = (0.0, 0.0, 0.0);
+        for (dx, dy) in steps {
+            let (nx, ny) = (x + dx, y + dy);
+            let n = index(nx, ny);
+            if mask.get(n) {
+                continue;
+            }
+            let b = beside(nx, ny);
+            let k = 1.0 / ((b - here).abs() + e);
+            v += k * (px[n] as f32 - black);
+            there += k * b;
+            weight += k;
+        }
+        if weight > 0.0 {
+            let ratio = (here + e).max(e) / (there / weight + e).max(e);
+            put(i as usize, ((v / weight + e) * ratio - e + black).clamp(0.0, white).round() as u16);
+        }
     }
 }
 
@@ -533,7 +549,7 @@ impl Gpu {
         let repaired = half && im.mask_count > 0 && match &frame.samples {
             Samples::Unpacked(px) if px.len() == (w * h) as usize => {
                 replaced.reserve(im.repairs.len());
-                repair(px, w as usize, &im.mask_bits, &im.repairs, recorded_dual.is_none(), |i, v| replaced.push((i as u32, v)));
+                repair(px, w as usize, (clip.mlv.black, clip.mlv.white), &im.mask_bits, &im.repairs, recorded_dual.is_none(), |i, v| replaced.push((i as u32, v)));
                 true
             }
             _ => false,

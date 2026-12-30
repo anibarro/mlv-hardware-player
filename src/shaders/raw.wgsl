@@ -91,8 +91,10 @@ fn masked(q0: vec2i) -> bool {
 
 fn ev(v: f32) -> f32 { return log2(max(v, 1.0)); }
 
-// Weighted mean of the nearest pixels of the same colour. A direction counts
-// more when the other colours change little along it (MLVApp's default method).
+// Rebuilds a pixel from the nearest ones in the same colour. The pixels between
+// them, which have the other colours, tell which of those are alike and
+// how much brighter or darker it is here. Without that, repairs next to fine
+// detail show as coloured dots. `repair` in gpu.rs does the same.
 @compute @workgroup_size(8, 8)
 fn fix_pixels(@builtin(global_invocation_id) id: vec3u) {
     let q = vec2i(id.xy);
@@ -102,25 +104,19 @@ fn fix_pixels(@builtin(global_invocation_id) id: vec3u) {
     // Rows two apart have different exposures in dual ISO: stay in the row.
     let dirs = select(4, 2, (p.flags & DUAL_ISO) != 0u);
     var step = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
-    var v: array<f32, 4>;
-    var d: array<f32, 4>;
-    var ok: array<bool, 4>;
-    var total = 0.0;
-    var low = 1e9;
-    for (var i = 0; i < dirs; i++) {
-        v[i] = at(q + 2 * step[i]);
-        ok[i] = !masked(q + 2 * step[i]);
-        d[i] = abs(ev(at(q + 3 * step[i])) - ev(at(q + step[i])));
-        if ok[i] { total += d[i]; low = min(low, v[i]); }
-    }
-    // Averaging logarithms is right for edges but biased in the noise floor.
-    let use_ev = low > 64.0;
-    var sum = 0.0;
+    let here = beside(q, dirs);
+    // Keeps ratios sane in the noise.
+    let e = 0.008 * p.white;
+    var v = 0.0;
+    var there = 0.0;
     var weight = 0.0;
     for (var i = 0; i < dirs; i++) {
-        if !ok[i] { continue; }
-        let w = total - d[i] + 0.001;
-        sum += w * select(v[i], ev(v[i]), use_ev);
+        let n = q + 2 * step[i];
+        if masked(n) { continue; }
+        let b = beside(n, dirs);
+        let w = 1.0 / (abs(b - here) + e);
+        v += w * at(n);
+        there += w * b;
         weight += w;
     }
     if weight == 0.0 {
@@ -128,8 +124,21 @@ fn fix_pixels(@builtin(global_invocation_id) id: vec3u) {
         put(q, (at(q + far) + at(q - far)) * 0.5);
         return;
     }
-    let r = sum / weight;
-    put(q, select(r, exp2(r), use_ev));
+    let ratio = max(here + e, e) / max(there / weight + e, e);
+    put(q, min((v / weight + e) * ratio - e, p.white));
+}
+
+// Mean of the pixels right next to one, which have the other colours.
+fn beside(q: vec2i, dirs: i32) -> f32 {
+    let row = pair(q, vec2i(1, 0));
+    return select(0.5 * (row + pair(q, vec2i(0, 1))), row, dirs == 2);
+}
+
+fn pair(q: vec2i, d: vec2i) -> f32 {
+    let a = masked(q - d);
+    let b = masked(q + d);
+    // A repaired pixel is no guide, unless there is nothing else.
+    return mix(at(q - d), at(q + d), select(0.5, select(0.0, 1.0, a), a != b));
 }
 
 // ------------------------------------------------------------- pattern noise
@@ -539,28 +548,41 @@ fn dead(q: vec2i) -> bool {
     return ((mask[i >> 5u] >> (i & 31u)) & 1u) != 0u;
 }
 
-// From the pair of neighbours in the same colour that agree best.
+// The method of `fix_pixels`, from the recorded bits.
 fn patched(q: vec2i) -> f32 {
-    var best = 1e9;
+    let dirs = select(4, 2, (p.flags & DUAL_ISO) != 0u);
+    var step = array<vec2i, 4>(vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1));
+    let here = level_beside(q, dirs);
+    let e = 0.008 * p.white;
     var v = 0.0;
-    // Rows two apart have different exposures in dual ISO: stay in the row.
-    let dirs = select(2, 1, (p.flags & DUAL_ISO) != 0u);
+    var there = 0.0;
+    var weight = 0.0;
     for (var i = 0; i < dirs; i++) {
-        let d = select(vec2i(0, 2), vec2i(2, 0), i == 0);
-        let a = mirror(q - d);
-        let b = mirror(q + d);
-        let da = dead(a);
-        let db = dead(b);
-        if da && db { continue; }
-        var x = level(a.x, a.y);
-        var y = level(b.x, b.y);
-        if da { x = y; }
-        if db { y = x; }
-        // One neighbour alone says nothing about agreement.
-        let apart = select(abs(x - y), 1e8, da || db);
-        if apart < best { best = apart; v = 0.5 * (x + y); }
+        let n = mirror(q + 2 * step[i]);
+        if dead(n) { continue; }
+        let b = level_beside(n, dirs);
+        let w = 1.0 / (abs(b - here) + e);
+        v += w * level(n.x, n.y);
+        there += w * b;
+        weight += w;
     }
-    return select(v, level(q.x, q.y), best == 1e9);
+    if weight == 0.0 { return level(q.x, q.y); }
+    let ratio = max(here + e, e) / max(there / weight + e, e);
+    return min((v / weight + e) * ratio - e, p.white);
+}
+
+fn level_beside(q: vec2i, dirs: i32) -> f32 {
+    let row = level_pair(q, vec2i(1, 0));
+    if dirs == 2 { return row; }
+    return 0.5 * (row + level_pair(q, vec2i(0, 1)));
+}
+
+fn level_pair(q: vec2i, d: vec2i) -> f32 {
+    let m = mirror(q - d);
+    let n = mirror(q + d);
+    let a = dead(m);
+    let b = dead(n);
+    return mix(level(m.x, m.y), level(n.x, n.y), select(0.5, select(0.0, 1.0, a), a != b));
 }
 
 // Red, both greens and blue of the cell that begins at q.
