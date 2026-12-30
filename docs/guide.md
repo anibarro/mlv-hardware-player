@@ -187,9 +187,11 @@ at full size. Dual ISO clips are merged in a simpler way while they play. It is 
 first, except on the Raspberry Pi 5.
 
 MLVApp's 283 focus pixel maps are built in. For a video mode without one, the
-player computes the positions. If dots remain, put a `.fpm` map from Magic
+player computes the positions. The maps list every place where a focus pixel can be,
+so the player looks at a few frames when it opens a clip and repairs only the ones
+that are really off, which keeps fine detail clean. If dots remain, put a `.fpm` map from Magic
 Lantern or MLVApp, named like `80000331_1808x1190.fpm`, beside the clip or beside
-the program.
+the program; everything in it is repaired.
 
 ## Supported clips and cameras
 

@@ -5,8 +5,9 @@
 
 use crate::color;
 use crate::decode::{Frame, decode_frame};
-use crate::focus::Mask;
+use crate::focus::{self, Mask};
 use crate::mlv::Mlv;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DualIso {
@@ -26,6 +27,8 @@ pub struct Analysis {
     pub stripes_needed: bool,
     /// Sensor coordinates.
     pub bad_pixels: Vec<(u16, u16)>,
+    /// The focus pixels that need a repair, in sensor coordinates.
+    pub focus_pixels: Vec<(u16, u16)>,
     pub dual_iso: Option<DualIso>,
     /// Kelvin and tint.
     pub auto_wb: (f32, f32),
@@ -72,36 +75,71 @@ pub fn first_settled(m: &Mlv) -> usize {
     (0..m.frames.len().min(MOST)).find(|&i| fits(i)).unwrap_or(0)
 }
 
+/// Frames spread over the clip, for everything measured when it opens.
+pub struct Samples {
+    /// Unreadable frames are left out.
+    frames: Vec<Frame>,
+    first: usize,
+    last: usize,
+}
+
+impl Samples {
+    const COUNT: usize = 9;
+
+    pub fn new(m: &Mlv, first: usize) -> Samples {
+        let last = m.frames.len() - 1;
+        let mut picks: Vec<usize> = (0..Samples::COUNT).map(|i| first + i * (last - first) / (Samples::COUNT - 1)).collect();
+        picks.dedup();
+        let frames = in_parallel(&picks, |&i| decode_frame(m, i).ok()).into_iter().flatten().collect();
+        Samples { frames, first, last }
+    }
+
+    fn at(&self, index: usize) -> Option<&Frame> {
+        self.frames.iter().find(|f| f.index == index)
+    }
+}
+
+/// Like `map`, with one thread per processor.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let work = || {
+            let mut mine = vec![];
+            while let i = next.fetch_add(1, Ordering::Relaxed)
+                && let Some(item) = items.get(i)
+            {
+                mine.push((i, f(item)));
+            }
+            mine
+        };
+        let jobs: Vec<_> = (0..threads.min(items.len())).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+    });
+    out.sort_unstable_by_key(|r| r.0);
+    out.into_iter().map(|r| r.1).collect()
+}
+
 /// Finds the level where the sensor clips, if that is below the white level in
 /// the file. Some lossless modes with fewer bits record one that is never
 /// reached, which would leave blown areas pink.
 ///
 /// Clipped pixels pile up on the highest level, while the brightest parts of
 /// an ordinary picture thin out towards it.
-pub fn white_level(m: &Mlv, first: usize) -> Option<i32> {
-    const FRAMES: usize = 9;
-    let last = m.frames.len() - 1;
-    let mut picks: Vec<usize> = (0..FRAMES).map(|i| first + i * (last - first) / (FRAMES - 1)).collect();
-    picks.dedup();
+pub fn white_level(m: &Mlv, samples: &Samples) -> Option<i32> {
     let (w, h) = (m.width as usize, m.height as usize);
-    let count = |i: usize| {
+    let counts = in_parallel(&samples.frames, |f| {
         let mut hist = vec![0u32; 1 << 16];
-        let raw = decode_frame(m, i).ok()?.to_u16(w * h);
+        let raw = f.to_u16(w * h);
         // Greens, which clip first in most light.
         for (y, row) in raw.chunks_exact(w).enumerate() {
             row[(y + 1) % 2..].iter().step_by(2).for_each(|&v| hist[v as usize] += 1);
         }
-        Some(hist)
-    };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        hist
+    });
     let mut hist = vec![0u32; 1 << 16];
-    for batch in picks.chunks(threads) {
-        std::thread::scope(|s| {
-            let jobs: Vec<_> = batch.iter().map(|&i| s.spawn(move || count(i))).collect();
-            for one in jobs.into_iter().filter_map(|j| j.join().ok()?) {
-                hist.iter_mut().zip(one).for_each(|(a, b)| *a += b);
-            }
-        });
+    for one in counts {
+        hist.iter_mut().zip(one).for_each(|(a, b)| *a += b);
     }
     clip_level(&hist, m.black, m.white)
 }
@@ -127,17 +165,14 @@ fn clip_level(hist: &[u32], black: i32, white: i32) -> Option<i32> {
     (pile > 4 * below).then_some(top as i32)
 }
 
-/// Runs on a few frames from `first_settled` on. `focus` marks pixels that are
-/// already known to be wrong at the pan position of the first frame.
-pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, String> {
-    let last = m.frames.len() - 1;
+/// Runs on a few of the frames. `focus` lists where focus pixels
+/// can be; `check` drops the ones that turn out to be fine.
+pub fn analyse(m: &Mlv, samples: &Samples, focus: &[(u16, u16)], check: bool) -> Result<Analysis, String> {
+    let (first_settled, last) = (samples.first, samples.last);
     let mut picks = vec![first_settled, last.midpoint(first_settled), last];
     picks.dedup();
     // A few unreadable frames shouldn't stop the clip from opening.
-    let mut frames: Vec<Frame> = std::thread::scope(|s| {
-        let jobs: Vec<_> = picks.iter().map(|&i| s.spawn(move || decode_frame(m, i))).collect();
-        jobs.into_iter().filter_map(|j| j.join().ok()?.ok()).collect()
-    });
+    let mut frames: Vec<&Frame> = picks.iter().filter_map(|&i| samples.at(i)).collect();
     if frames.is_empty() {
         return Err(decode_frame(m, 0).err().unwrap_or_else(|| "no readable frames".into()));
     }
@@ -149,21 +184,35 @@ pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, 
     if let [false, true, rest @ ..] = &dual[..]
         && rest.iter().all(|&d| d)
     {
-        match decode_frame(m, last / 4) {
-            Ok(f) if dark_row(m, &f, ratio).is_some() => frames[0] = f,
+        match samples.at(first_settled + (last - first_settled) / 4) {
+            Some(f) if dark_row(m, f, ratio).is_some() => frames[0] = f,
             _ => drop(frames.remove(0)),
         }
     }
-    let first = &frames[0];
-    let images: Vec<Image> = std::thread::scope(|s| {
-        let jobs: Vec<_> = frames.iter().map(|f| s.spawn(move || Image::new(m, f))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
-    });
+    let first = frames[0];
+    let images = in_parallel(&frames, |f| Image::new(m, f));
     let img = &images[0];
 
     let dual_iso = dark_row(m, first, ratio)
         .and_then(|row| match_exposures(img, row))
         .filter(|d| d.gain > if tagged { 1.2 } else { 1.8 });
+    let focus_pixels = if check && !focus.is_empty() {
+        // More frames than for the rest: movement tells detail from errors.
+        let others: Vec<&Frame> = samples.frames.iter().filter(|f| frames.iter().all(|g| g.index != f.index)).collect();
+        let more = in_parallel(&others, |f| Image::new(m, f));
+        let views: Vec<_> = frames
+            .iter()
+            .zip(&images)
+            .chain(others.iter().zip(&more))
+            .map(|(f, i)| focus::View { px: &i.px, w: i.w, pan: f.pan, white: i.white, step: i.step })
+            .collect();
+        focus::only_wrong(focus, &views, dual_iso.is_some())
+    } else {
+        focus.to_vec()
+    };
+    let mut known = Mask::new(m.width, m.height);
+    known.add_sensor(&focus_pixels, pan, m.width, m.height);
+    let known = &known;
     let ((stripes, stripes_needed), auto_wb, defects) = std::thread::scope(|s| {
         let stripes = s.spawn(|| if dual_iso.is_some() { ([1.0; 8], false) } else { stripes(img) });
         let wb = s.spawn(|| auto_wb(m, img, dual_iso));
@@ -171,7 +220,7 @@ pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, 
             .iter()
             .zip(&images)
             .map(|(f, img)| {
-                let skip = if f.pan == pan { Some(focus) } else { None };
+                let skip = if f.pan == pan { Some(known) } else { None };
                 find_bad_pixels(img, skip, dual_iso.is_some(), frames.len() >= 3)
             })
             .collect();
@@ -196,6 +245,7 @@ pub fn analyse(m: &Mlv, first_settled: usize, focus: &Mask) -> Result<Analysis, 
         stripes,
         stripes_needed,
         bad_pixels: bad.unwrap_or_default(),
+        focus_pixels,
         dual_iso,
         auto_wb,
     })

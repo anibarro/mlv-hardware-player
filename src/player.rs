@@ -28,7 +28,8 @@ impl Clip {
 
     pub fn from_mlv(mut mlv: Mlv) -> Result<Clip, String> {
         let first = analysis::first_settled(&mlv);
-        if let Some(white) = analysis::white_level(&mlv, first) {
+        let samples = analysis::Samples::new(&mlv, first);
+        if let Some(white) = analysis::white_level(&mlv, &samples) {
             mlv.white = white;
         }
         let model = mlv.meta.camera_model;
@@ -38,12 +39,9 @@ impl Clip {
         let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
         let dirs: Vec<&Path> = [mlv.path.parent(), exe.as_deref()].into_iter().flatten().collect();
         let focus = focus::find(model, mlv.raw_width, mlv.raw_height, crop_rec, &dirs);
-
-        let mut mask = Mask::new(mlv.width, mlv.height);
-        if let Some((px, _)) = &focus {
-            mask.add_sensor(px, mlv.frames[0].pan, mlv.width, mlv.height);
-        }
-        let analysis = analysis::analyse(&mlv, first, &mask)?;
+        // Somebody who made a map for the clip wants all of it repaired.
+        let (listed, check) = focus.as_ref().map_or((&[][..], false), |(px, s)| (px, *s != focus::Source::File));
+        let analysis = analysis::analyse(&mlv, &samples, listed, check)?;
         let camera = Camera::find(model);
         let as_shot = mlv.wb.as_ref().and_then(|w| color::as_shot(camera, w, analysis.auto_wb));
         let dark = if mlv.dark.is_some() { decode::dark_frame(&mlv, &mlv).ok() } else { None };
@@ -70,8 +68,8 @@ impl Clip {
     pub fn mask(&self, pan: (u16, u16), focus: bool, bad: bool) -> Mask {
         let (w, h) = (self.mlv.width, self.mlv.height);
         let mut m = Mask::new(w, h);
-        if let Some((px, _)) = self.focus.as_ref().filter(|_| focus) {
-            m.add_sensor(px, pan, w, h);
+        if focus {
+            m.add_sensor(&self.analysis.focus_pixels, pan, w, h);
         }
         if bad {
             m.add_sensor(&self.analysis.bad_pixels, pan, w, h);
